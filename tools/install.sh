@@ -7,7 +7,9 @@
 #   3. Applies the persistent wifi hardening (power-save off, onboard radio off),
 #      and builds the AIC8800 driver if an AIC8800-based USB adapter is present.
 #   4. Copies the device code into the working dir (/home/rpi/dw).
-#   5. Installs and enables the systemd services one consistent way.
+#   5. Gives the service user camera/GPIO/I2C/SPI access and ownership of the
+#      working dir (older devices ran the code as root).
+#   6. Installs and enables the systemd services one consistent way.
 #
 # It NEVER overwrites device-specific secrets: an existing waterMonitor.ini or
 # wifi.conf is left exactly as-is (only seeded from a template if missing).
@@ -238,7 +240,31 @@ else
     info "keeping existing waterMonitor.ini (not overwritten)"
 fi
 
-# --- 5. systemd services ----------------------------------------------------
+# --- 5. service user permissions --------------------------------------------
+# dw_monitor.service runs as $DW_USER, not root. Older devices ran the code as
+# root, so their logs and images are root-owned and their service user was
+# never given hardware access. Without these groups picamera2 fails with
+# "Camera __init__ sequence did not complete" and RPi.GPIO can't drive the LED
+# on GPIO17 -- the device keeps uploading, just with no image.
+#   video -> camera (/dev/video*, /dev/media*, /dev/dma_heap)  gpio -> LED
+#   i2c   -> Atlas EZO probes                                  spi  -> sensor board
+say "Granting $DW_USER access to the camera, GPIO, I2C and SPI"
+for g in video gpio i2c spi; do
+    if ! getent group "$g" >/dev/null; then
+        info "group '$g' does not exist on this image; skipping"
+    elif id -nG "$DW_USER" | tr ' ' '\n' | grep -qx "$g"; then
+        info "$DW_USER already in '$g'"
+    else
+        usermod -aG "$g" "$DW_USER"
+        info "added $DW_USER to '$g'"
+    fi
+done
+# Take back files a root-era service left behind (log, images, payload backlog),
+# or the service can't append to its own log.
+chown -R "$DW_USER:$DW_USER" "$DW_DIR"
+info "$DW_DIR is owned by $DW_USER"
+
+# --- 6. systemd services ----------------------------------------------------
 say "Installing systemd services"
 for u in "${UNITS[@]}"; do
     if [ -f "$SCRIPT_DIR/$u" ]; then
