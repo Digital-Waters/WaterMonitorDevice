@@ -3,14 +3,7 @@ from smbus2 import SMBus
 from smbus2 import i2c_msg
 import logging
 import RPi.GPIO as GPIO
-# from builtins import None
-# from pip._vendor.distlib.util import OR
-# from samba.tests.dcerpc import integer
-# from meld.filters import try_compile
-# from gi import importer
-
-# import SMbus(1) as bus from smbus2
-
+import struct
 
 # TODO: I think a lot of the constants in this file should come from a
 # configuration file somewhere
@@ -27,8 +20,6 @@ import RPi.GPIO as GPIO
 class WqmMeasurement:
     def __init__(self, i2caddr, ch, idx):
         self.i2caddr = addr
-
-
 
 
 class AdcAds1115:
@@ -83,30 +74,28 @@ class AdcAds1115:
           set to 0 0 11 (disabled / high-impedance)
                                                     
     """    
-    REG_CONV=0x00
-    REG_CONF=0x01
-    REG_LO_THRESH=0x02
-    REG_HI_THRESH=0x03
+    REG_CONV = 0x00
+    REG_CONF = 0x01
+    REG_LO_THRESH = 0x02
+    REG_HI_THRESH = 0x03
     
     
     CH_0_1 = 0x00
     CH_0_3 = 0x01
     CH_1_3 = 0x02
     CH_2_3 = 0x03
-    CH_0 = 0x04
-    CH_1 = 0x05
-    CH_2 = 0x06
-    CH_3 = 0x07
+    CH_0   = 0x04
+    CH_1   = 0x05
+    CH_2   = 0x06
+    CH_3   = 0x07
     
     
-    
-    
-    FSR6_144 = dict(rv=0x00, val=6.144)
-    FSR4_096 = dict(rv=0x01, val=4.096)
-    FSR2_048 = dict(rv=0x02, val=2.048)
-    FSR1_024 = dict(rv=0x03, val=1.024)
-    FSR0_512 = dict(rv=0x04, val=0.512)
-    FSR0_256 = dict(rv=0x05, val=0.256)
+    FSR6_144 = dict(rv=0x00, val=6.144, lsb=0.0001875)
+    FSR4_096 = dict(rv=0x01, val=4.096, lsb=0.000125)
+    FSR2_048 = dict(rv=0x02, val=2.048, lsb=0.0000625)
+    FSR1_024 = dict(rv=0x03, val=1.024, lsb=0.00003125)
+    FSR0_512 = dict(rv=0x04, val=0.512, lsb=0.000015625)
+    FSR0_256 = dict(rv=0x05, val=0.256, lsb=0.0000078125)
     
     RATE8   = 0x00
     RATE16  = 0x01
@@ -117,12 +106,11 @@ class AdcAds1115:
     RATE475 = 0x06
     RATE860 = 0x07
     
-    
     def byteSwap(self, wordin):
         return ((wordin & 0xFF) << 8) | ((wordin >> 8) & 0xFF)
-        
     
     def prepareConfig(self, mux, pga, dr):
+
         # default disables the alert pin and sets it to high-impedance and 
         # the convert bit set
         conf = 0x8003
@@ -157,7 +145,7 @@ class AdcAds1115:
                                 
                 bus.close()
                 
-                print(f'config_register: 0x{word:04X}')
+                self.log.debug(f'config_register: 0x{word:04X}')
                 
                 return (word & 0x8000) == 0x8000
                 
@@ -173,10 +161,12 @@ class AdcAds1115:
         try:
             with SMBus(1) as bus:
 
-                word = bus.read_word_data(self.addr, AdcAds1115.REG_CONV)
+                raw = bus.read_word_data(self.addr, AdcAds1115.REG_CONV)
+                (big_endian_value,) = struct.unpack('>h', struct.pack('<H', raw))
+
                 bus.close()
                 
-                return self.byteSwap(word)
+                return big_endian_value * self.fsr['lsb']
                 
                 
         except Exception as e:
@@ -197,55 +187,25 @@ class AdcAds1115:
 
         try:
             with SMBus(1) as bus:
+                self.fsr = fsr
                 conf = self.prepareConfig(ch, fsr, self.rate)
                 
                 # Write the address followed by the configuration address 
                 # pointer, followed by the configuration word MSB, LSB
                 data = [(conf&0xFF), ((conf>>8) & 0xFF)]
                 bus.write_i2c_block_data(self.addr, AdcAds1115.REG_CONF, data)
-                
-                
-                # write = i2c_msg.write(self.addr, [ord('R')])
-                # bus.i2c_rdwr(write)
-                # time.sleep(0.6)  # EZO-EC needs ~600ms for a reading
-
-                # read = i2c_msg.read(WqmHat.I2C_EC_ADDR, 31)
-                # bus.i2c_rdwr(read)
-                # response = list(read)
-
-                # response_code = response[0]
-                # if response_code != 1:
-                #     # self.log.warning(f"Atlas Scientific EZO-EC response code {response_code} — probe not ready or error.")
-                #     raise Exception(f"Atlas Scientific EZO-EC response code {response_code} — probe not ready or error.")
-                
+                                
                 bus.close()
     
-            # Response format: EC,TDS,SAL,SG — return EC value in uS/cm
-            # data_string = ''.join(chr(b) for b in response[1:] if b != 0).strip()
-            # ec = float(data_string.split(',')[0])
-            # self.log.info(f"Conductivity (EZO-EC): {ec} uS/cm")
-            # return ec
-            #
-
-        # except ImportError:
-        #     self.log.warning("smbus2 not available; cannot read Atlas Scientific EZO-EC probe.")
-        #     return None
         except Exception as e:
             self.log.warning(f"Exception: {e}")
             bus.close()
             return None
 
-        
-    
-    
-    
     def __init__(self, log, i2c_addr, rate=0x00):
         self.log = log
         self.addr = i2c_addr
         self.setConversionRate(rate)
-    
-    
-
 
 class WqmHat:
     # EZO-EC default I2C address
@@ -320,14 +280,10 @@ class WqmHat:
             self.log.info(f"Conductivity (EZO-EC): {ec} uS/cm")
             return ec
     
-        # except ImportError:
-        #     self.log.warning("smbus2 not available; cannot read Atlas Scientific EZO-EC probe.")
-        #     return None
         except Exception as e:
             self.log.warning(f"Exception: {e}")
             bus.close()
             return None
-
 
     def readADC(self, idx:int, ch:int):
         adc_val = None
@@ -343,12 +299,16 @@ class WqmHat:
             adc_val = self.adc1.readConversion()
                         
         elif idx == 1:
-            self.adc2.startConversion(AdcAds1115.CH_0_1, AdcAds1115.FSR2_048)
+            self.adc2.startConversion(ch, AdcAds1115.FSR2_048)
+            while not self.adc2.conversionReady():
+                # TODO: We need a breakout here 
+                time.sleep(0.1)
+            
+            adc_val = self.adc2.readConversion()
         else:
             raise Exception("Invalid ADC index")
         
         return adc_val
-
 
     def enable(self):
         GPIO.output(7, GPIO.HIGH)
@@ -368,17 +328,6 @@ class WqmHat:
         GPIO.setup(7, GPIO.OUT)
         
         
-        # try:
-        #     self.bus = SMBus(1)
-        # except ImportError:
-        #     log.warning("smbus2 not available; cannot read Atlas Scientific EZO-EC probe.")
-        #     return None
-        # except Exception as e:
-        #     log.warning(f"Atlas Scientific EZO-EC read failed: {e}")
-        #     return None
-            
-
-
 if __name__ == "__main__":
     print("Running stand-alone")
     log = logging.getLogger('DWLogger')
@@ -411,17 +360,31 @@ if __name__ == "__main__":
         val = hat.readADC(0, AdcAds1115.CH_3)
         print(f'Adc value: {val}')
         
+        val = hat.readADC(1, AdcAds1115.CH_0_1)
+        print(f'Adc value: {val}')
+
+        val = hat.readADC(1, AdcAds1115.CH_0_3)
+        print(f'Adc value: {val}')
+
+        val = hat.readADC(1, AdcAds1115.CH_1_3)
+        print(f'Adc value: {val}')
+
+        val = hat.readADC(1, AdcAds1115.CH_2_3)
+        print(f'Adc value: {val}')
+
+        val = hat.readADC(1, AdcAds1115.CH_0)
+        print(f'Adc value: {val}')
+
+        val = hat.readADC(1, AdcAds1115.CH_1)
+        print(f'Adc value: {val}')
+        
+        val = hat.readADC(1, AdcAds1115.CH_2)
+        print(f'Adc value: {val}')
+
+        val = hat.readADC(1, AdcAds1115.CH_3)
+        print(f'Adc value: {val}')
         hat.disable()
         
     except Exception as e:
         log.warning(f"Exception: {e}")
             
-    
-    
-    # adc = AdcAds1115(WqmHat.I2C_ADC1_ADDR)
-    #
-    # adc.startConversion(adc.CH_0_1, adc.FSR2_048)
-    # hat.captureConductivity(0.0)
-    # log = initlog()
-    # getConfig()
-    # main()
