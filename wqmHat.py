@@ -6,9 +6,6 @@ import RPi.GPIO as GPIO
 import struct
 
 
-# logger.setLevel(logging.DEBUG)
-
-
 # TODO: I think a lot of the constants in this file should come from a
 # configuration file somewhere
 
@@ -240,20 +237,6 @@ class RtcMcp7940:
     device as a UTC timestamp.
     
     
-    Note
-    1: Loading invalid values into the time and
-       date registers will result in undefined
-       operation.
-    2: To avoid rollover issues when loading
-       new time and date values, the oscillator/
-       clock input should be disabled by clearing
-       the ST bit for External Crystal mode and
-       the EXTOSC bit for External Clock Input
-       mode. After waiting for the OSCRUN bit
-       to clear, the new values can be loaded
-      and the ST or EXTOSC bit can then be
-      re-enabled.
-    
     """
     
     REG_RTC_SEC   = 0x00
@@ -266,14 +249,14 @@ class RtcMcp7940:
     REG_RTC_CTRL  = 0x07
     REG_RTC_OSCTR = 0x08
     
-    def bcdToInt(self, bcd):
+    def bcdToInt(self, bcd, upper_mask):
         """
         This RTC uses BCD to represent each time register. This converts 
         a BCD representation to an integer
         """
-        pass
+        return (bcd & 0x0F) + ((bcd & upper_mask) >> 4)*10
     
-    def intToBcd(self, int_in):
+    def intToBcd(self, int_in, upper_mask):
         """
         This RTC uses BCD to represent each time register; this converts
         an integer into its BCD representation
@@ -283,16 +266,14 @@ class RtcMcp7940:
             
     def isInited(self):
         """
-        Returns true of the clock has previously been set
+        Checks to see if the oscillatoor is running. If not then it's a pretty
+        good indication that the RTC has not been initialized
         """
-        #self.readReg(RtcMcp7940.)
-        if self.readTime() == True:
-            # TODO
-            return True
-
-        return False
+        data = self.readReg(RtcMcp7940.REG_RTC_WKDAY)
+        return ((data & 0x20) == 0x20) if data is not None else False  
     
-    def configure(self):
+    
+    def configure(self, initial_timestamp):
         """
         This device needs some configuration depending on the mode we are 
         using. Namely, we need to enable the oscillator, configure the
@@ -301,11 +282,40 @@ class RtcMcp7940:
         and verify that the EXTOSC bit is cleared in the RTCC register.
         We also need to do some time setting like making sure we're in 24-hour
         mode, etc.
+        BUT: Because they mix control bits in with regular timekeeping bits 
+        we need to be careful about setting and clearing these bits.
+        
+        From the datasheet:
+            Note
+        1: Loading invalid values into the time and
+           date registers will result in undefined
+           operation.
+        2: To avoid rollover issues when loading
+           new time and date values, the oscillator/
+           clock input should be disabled by clearing
+           the ST bit for External Crystal mode and
+           the EXTOSC bit for External Clock Input
+           mode. After waiting for the OSCRUN bit
+           to clear, the new values can be loaded
+           and the ST or EXTOSC bit can then be
+           re-enabled.
         """
+        # The default configuration is to set the oscillator to crystal
+        # input, 24-hour time, and set the Multi Fuction Pin to Alarm
+        # output
+        
         pass
     
     def readReg(self, reg):
-        pass
+        try :
+            with SMBus(1) as bus:
+                data = bus.read_byte_data(self.addr, reg)
+                return data
+                
+        except Exception as e:
+            self.log.error(f'Could not read register {reg}: {e}')
+            return None
+        
     
     def writeReg(self, reg, val):
         pass
@@ -335,20 +345,24 @@ class RtcMcp7940:
                 # Now we need to check the OSCRUN flag in the WKDAY register
                 # To see if the unit is running
                 OscRunning = (data[4] & 0x20) == 0x20
-                OscRunning = True
                  
                 # Now parse each register and build the timestamp
                 if(OscRunning):
-                    print('Oscillator is running')
-                    seconds = (data[0] & 0x0F) + ((data[0] & 0x70) >> 4)*10
+                    self.log.debug('Oscillator is running')
+                    seconds = self.bcdToInt(data[0], 0x70)#(data[0] & 0x0F) + ((data[0] & 0x70) >> 4)*10
                     self.log.debug(f'seconds: {seconds}')
-                    minutes = (data[1] & 0x0F) + ((data[1] & 0x70) >> 4)*10
+                    minutes = self.bcdToInt(data[1], 0x70) #(data[1] & 0x0F) + ((data[1] & 0x70) >> 4)*10
                     self.log.debug(f'minutes: {minutes}')
                     # TODO: assumes we're in 24-hour mode
-                    hours   = (data[2] & 0x0F) + ((data[2] & 0x30) >> 4)*10
+                    hours   = self.bcdToInt(data[2], 0x30) #, upper_mask)(data[2] & 0x0F) + ((data[2] & 0x30) >> 4)*10
                     self.log.debug(f'hours: {hours}')
-                    
-                    
+                    date    = self.bcdToInt(data[4], 0x30)
+                    self.log.debug(f'date: {date}')
+                    month   = self.bcdToInt(data[5], 0x10)
+                    self.log.debug(f'month: {month}')
+                    leapyear = (data[5] & 0x20) == 0x20 
+                    year    = self.bcdToInt(data[6], 0xF0)
+                    self.log.debug(f'year: {year}')
                     
                     return True
 
@@ -419,7 +433,6 @@ class WqmHat:
         sanity check. We can also check the oscillator stopped flag.
         """
         return self.rtc.isInited()
-        pass
     
     def rtcGetTime(self):
         """
@@ -576,6 +589,9 @@ if __name__ == "__main__":
             logger.info("RTC has been initialized, maybe")
         else:
             logger.error("RTC has NOT been initialized")
+            # So initialize it:
+            utc = time.gmtime(time.time())
+            
         
         hat.enable() 
         time.sleep(2)
