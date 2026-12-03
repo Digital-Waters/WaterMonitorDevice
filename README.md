@@ -401,3 +401,28 @@ ORP).
 You can also simulate probe inputs by attaching an appropriate adjustable voltage supply to the probe input. 
 
 **CAUTION**: Do not exceed the voltage limits for the probe input you are simulating!
+
+
+# LoRa modem support
+The LoRa modem uses the packet library from the WmdEmbeddedCode project.
+A Makefile exists in the common/pkt_handler path. Note that this must be either cross-compiled for the Raspberry Pi Zero or (the simpler option) built natively on a Raspberry Pi Zero. Note that many parts of the WmdEmbedded Code project must be present to build the library so it's best to just clone the whole repository onto a pi.
+Once the Library has successfulyy built you should have a file named pkt_handler.so in the common/pkt_handler directory. 
+Copy this file to the WaterMonitorDevice code root (or wherever the modemLora.py module is located.
+At this point you should be able to run the modemLora.py stand-alone to test the integration. Note that tto actually send LoRa data you will need to attach a USB-to-serial bridge to a LoRa modem. You'll also need a LoRa bridge device on the other end if you want to send and receive actual data. 
+
+The modemLoRa module needs to have PySerial installed in order to work propery. This can be done using pip as:
+
+```
+pip install PySerial
+```
+
+Note that this didn't work for me, I needed to install via apt
+
+```
+sudo apt install python3-pserial
+```
+
+
+
+
+
