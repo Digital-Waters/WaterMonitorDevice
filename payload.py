@@ -3,7 +3,7 @@ import os
 import json
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 from datetime import datetime, timezone
-
+from modemMeshtastic import ModemMeshtastic
 
 # The device's payloadData still uses the historical snake_case keys, but the v2
 # API (POST /api/v1/captures) expects camelCase and identifies a device by its
@@ -163,43 +163,89 @@ def _postCapture(session, url, apiKey, body, imagePath, log, maxRetries, timeout
         return _postCapture(session, url, apiKey, body, None, log, maxRetries, timeoutSeconds)
 
 
-def uploadPayload(payloadData, log, secrets, fromFile, maxRetries=3, session=None):
+def uploadPayload(modem, payloadData, log, secrets, fromFile, maxRetries=3, session=None):
     url = secrets["apiURL"]
     apiKey = secrets["apiKey"]
     timeoutSeconds = 15  # network timeout so we don't hang
 
-    # Reuse one HTTP connection across the live upload and the backlog drain it
-    # triggers. A caller mid-drain passes its own session (and owns closing it);
-    # a top-level call creates one here and closes it when done.
-    ownsSession = session is None
-    if ownsSession:
-        session = requests.Session()
+    if modem['type'] == 'meshtastic':
+        mesh = ModemMeshtastic(modem['port'])
 
-    try:
-        body = _buildCaptureBody(payloadData, log)
-        imagePath = _resolveImagePath(payloadData, log)
+        if mesh.verifyPort():
+            body = _buildCaptureBody(payloadData, log)
+            # we are sending a json blob as a Meshtastic text message
+            # in order to be able to send the data up to the server on the other 
+            # end, we need to pass the API key as well as the url. In order to do 
+            # this, we'll wrap the json data blob in another one containing the
+            # API key and URL
+            # Note that this is a potentially HUGE security issue but there's
+            # no current solution I can deploy quickly.
+            # Ideally the device IDs of devices meshed to a destination node
+            # Will be pre-shared and their keys will live on the final node.
+            # That way we can just do a quick lookup on the Mesh-to-internet
+            # node. 
+            # Actually scratch all that, that's really the right way to do it,
+            # so I'm hard-coding the API key on the server for now.
+            # packet = {'api':apiKey, 'url':url, 'body':body}
 
-        uploaded = _postCapture(
-            session, url, apiKey, body, imagePath, log, maxRetries, timeoutSeconds
-        )
 
-        if uploaded:
-            # Only a live capture drains the backlog; a backlog replay (fromFile)
-            # must not recurse into another drain. Hand the same session down so
-            # the whole drain rides one connection.
-            if not fromFile:
-                try:
-                    uploadSavedPayloads(log, secrets, session=session)
-                except Exception as e:
-                    log.error(f"Error draining saved payloads: {e}")
-            return True
+            if 'ch' in modem and not modem['ch'] is None:
+                log.info(f"Setting modem channel to {modem['ch']}")
+                mesh.setChannel(modem['ch']) # redundant
+                mesh.writeMessageIdx(json.dumps(body), modem['ch'])
+                # Note that twe currently don't get any feedback that the message 
+                # was successfully received, so the safest thing to do is save the
+                # data to a file
+                
+            else:
+                pass
+                
+            # TODO: This is a stretch goal 
+            # if 'dest' in modem and not modem['dest'] is None:
+            #     log.info(f"Setting modem destination to {modem['dest']}")
+            #     mesh.setDestNode(modem['dest'])
+        
+        
+            
+            #modem.writeMessage()
+            
+        else:
+            log.error(f"Modem is not present on {modem['port']}")
+            
 
-        if not fromFile:
-            savePayload(payloadData, log)
-        return False
-    finally:
+    else:
+        # Reuse one HTTP connection across the live upload and the backlog drain it
+        # triggers. A caller mid-drain passes its own session (and owns closing it);
+        # a top-level call creates one here and closes it when done.
+        ownsSession = session is None
         if ownsSession:
-            session.close()
+            session = requests.Session()
+    
+        try:
+            body = _buildCaptureBody(payloadData, log)
+            imagePath = _resolveImagePath(payloadData, log)
+    
+            uploaded = _postCapture(
+                session, url, apiKey, body, imagePath, log, maxRetries, timeoutSeconds
+            )
+    
+            if uploaded:
+                # Only a live capture drains the backlog; a backlog replay (fromFile)
+                # must not recurse into another drain. Hand the same session down so
+                # the whole drain rides one connection.
+                if not fromFile:
+                    try:
+                        uploadSavedPayloads(log, secrets, session=session)
+                    except Exception as e:
+                        log.error(f"Error draining saved payloads: {e}")
+                return True
+    
+            if not fromFile:
+                savePayload(payloadData, log)
+            return False
+        finally:
+            if ownsSession:
+                session.close()
 
 
 def savePayload(payload, log):

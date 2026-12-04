@@ -14,6 +14,7 @@ import configWriter
 import imageToRGBA
 
 
+
 interval = 5  # Set interval in seconds
 # Rolling-log defaults (overridable in waterMonitor.ini [GENERAL]):
 # each log file grows to LogMaxFileSizeMB, then rolls over; we keep LogFileCount
@@ -24,6 +25,7 @@ LogFileCount = 20
 payloadData = {}
 logFile = 'waterDeviceLog.txt'
 apikey = ""
+modem={'type':'default', 'port':None}
 
 # Function to get device ID dynamically from /proc/cpuinfo
 def load_device_id():
@@ -38,18 +40,26 @@ def load_device_id():
         raise RuntimeError("Failed to load device ID") from e
 
 def getConfig(): 
-    global interval, sensors, secrets
+    global interval, sensors, secrets, modem, modem_port
     config = ConfigParser(interpolation=None)
 
     try:
         config.read("waterMonitor.ini")
         interval = int(config["GENERAL"]["sleepInterval"])
         secrets = config["SECRETS"]
+        modem['type'] = config["COMMS"]["modem"] if "COMMS" in config else "default"
+        
+        if modem['type'] == 'meshtastic':
+            modem['port'] = config['COMMS']['port']
+            modem['ch'] = config['COMMS']['ch'] if 'ch' in config['COMMS'] else None
+            modem['dest'] = config['COMMS']['dest'] if 'dest' in config['COMMS'] else None
+        
         log.info("successfully parsed the config file!")
     except:
         configWriter.createConfig()
         getConfig()
         log.error("error parsing config file, will use default values!")
+
 
 
 def main():
@@ -164,7 +174,8 @@ def captureORP():
     payloadData.update({"sensor_orp": orpSensor.captureORP(log)})
 
 def sendDataPayload():
-    payload.uploadPayload(payloadData, log, secrets, fromFile=False)
+    payload.uploadPayload(modem, payloadData, log, secrets, fromFile=False)
+    
 
 if __name__ == "__main__":
     log = initlog()

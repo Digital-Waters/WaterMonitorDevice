@@ -401,3 +401,42 @@ ORP).
 You can also simulate probe inputs by attaching an appropriate adjustable voltage supply to the probe input. 
 
 **CAUTION**: Do not exceed the voltage limits for the probe input you are simulating!
+
+# Meshtastic Comms
+Meshtastic is a mesh network based on LoRa technology as licensed from Semtech.
+In order to use a Meshtastic modem with the Raspberry pi, it it necessary to install the Meshtastic CLI.
+
+To do so it may be necessary to install pipx as well as the meshtastic[cli] module:
+
+On the RPi:
+
+```
+# Install meshtastic[cli]
+pip3 install --upgrade "meshtastic[cli]"
+
+# If the above fails with an "externally managed environnment" error, 
+# install pipx as below:
+
+# Install meshtastic cli on the raspberry pi:
+sudo apt install pipx && pipx install "meshtastic[cli]"
+```
+
+For my purposes I am using the Heltec V4 board with the latest alpha firmware installed [2.8.3.65961e2] as of the time of this writing.
+
+The modem should be plugged into the RPi's OTG port.
+
+Set the configuration value in the waterMonitor.ini config file:
+
+[COMMS]
+modem=meshtastic
+
+
+
+
+
+
+
+
+
+
+
