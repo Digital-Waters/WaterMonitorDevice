@@ -40,6 +40,10 @@ class ModemMeshtastic:
         '''
         
         '''
+        if dest is not None:
+            self.dest_node = dest
+        
+        subprocess.run(['meshtastic', '--port', f'{self.port}', '--dest', f'{self.dest_node}', '--sendtext',  f"{msg}"])
         pass
     
     def setChannel(self, ch_idx):
@@ -63,5 +67,6 @@ if __name__ == "__main__":
     modem = ModemMeshtastic('/dev/ttyACM0')
     print(f'modem port exists:{modem.verifyPort()}')
     modem.writeMessageIdx("Hi, there", 1)
+    modem.writeMessageDest("Hi, there", '0x526dce4c')
     
     

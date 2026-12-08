@@ -187,6 +187,14 @@ def uploadPayload(modem, payloadData, log, secrets, fromFile, maxRetries=3, sess
             # Actually scratch all that, that's really the right way to do it,
             # so I'm hard-coding the API key on the server for now.
             # packet = {'api':apiKey, 'url':url, 'body':body}
+            
+            if 'dest' in modem and not modem['dest'] is None:
+                log.info(f"Setting modem dest to {modem['dest']}")
+                mesh.setDestNode(modem['dest']) # redundant
+                mesh.writeMessageDest(json.dumps(body), modem['dest'])
+                # Note that twe currently don't get any feedback that the message 
+                # was successfully received, so the safest thing to do is save the
+                # data to a file
 
 
             if 'ch' in modem and not modem['ch'] is None:
