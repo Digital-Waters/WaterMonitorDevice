@@ -221,39 +221,41 @@ def uploadPayload(modem, payloadData, log, secrets, fromFile, maxRetries=3, sess
             log.error(f"Modem is not present on {modem['port']}")
             
 
-    else:
-        # Reuse one HTTP connection across the live upload and the backlog drain it
-        # triggers. A caller mid-drain passes its own session (and owns closing it);
-        # a top-level call creates one here and closes it when done.
-        ownsSession = session is None
-        if ownsSession:
-            session = requests.Session()
     
-        try:
-            body = _buildCaptureBody(payloadData, log)
-            imagePath = _resolveImagePath(payloadData, log)
-    
-            uploaded = _postCapture(
-                session, url, apiKey, body, imagePath, log, maxRetries, timeoutSeconds
-            )
-    
-            if uploaded:
-                # Only a live capture drains the backlog; a backlog replay (fromFile)
-                # must not recurse into another drain. Hand the same session down so
-                # the whole drain rides one connection.
-                if not fromFile:
-                    try:
-                        uploadSavedPayloads(log, secrets, session=session)
-                    except Exception as e:
-                        log.error(f"Error draining saved payloads: {e}")
-                return True
-    
+    # Try the internal WiFi even if another modem is specified in order to 
+    # drain the backlog 
+    # Reuse one HTTP connection across the live upload and the backlog drain it
+    # triggers. A caller mid-drain passes its own session (and owns closing it);
+    # a top-level call creates one here and closes it when done.
+    ownsSession = session is None
+    if ownsSession:
+        session = requests.Session()
+
+    try:
+        body = _buildCaptureBody(payloadData, log)
+        imagePath = _resolveImagePath(payloadData, log)
+
+        uploaded = _postCapture(
+            session, url, apiKey, body, imagePath, log, maxRetries, timeoutSeconds
+        )
+
+        if uploaded:
+            # Only a live capture drains the backlog; a backlog replay (fromFile)
+            # must not recurse into another drain. Hand the same session down so
+            # the whole drain rides one connection.
             if not fromFile:
-                savePayload(payloadData, log)
-            return False
-        finally:
-            if ownsSession:
-                session.close()
+                try:
+                    uploadSavedPayloads(log, secrets, session=session)
+                except Exception as e:
+                    log.error(f"Error draining saved payloads: {e}")
+            return True
+
+        if not fromFile:
+            savePayload(payloadData, log)
+        return False
+    finally:
+        if ownsSession:
+            session.close()
 
 
 def savePayload(payload, log):
