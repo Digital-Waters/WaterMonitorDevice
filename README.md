@@ -272,6 +272,33 @@ sudo systemctl restart myscript.service
 sudo systemctl disable myscript.service
 ```
 
+# Storage and recovery
+**Photos.** Before each capture the device checks how full the SD card is. At 80%
+it deletes the oldest uploaded photos until the card is at 70%. Photos still
+waiting to upload are deleted only if that is not enough, and their readings
+still upload. Change the limits with `imagecleanupstartpercent` and
+`imagecleanupstoppercent` in `waterMonitor.ini`. Usage and deletions are logged
+and reported in the device status.
+
+**Config.** The program never writes to `waterMonitor.ini`. It keeps a copy of the
+last version that worked in `waterMonitor.last-good.ini` and runs from that if the
+file is broken or missing. With neither, it keeps sampling and saves readings
+until the file is fixed. Restart the service after editing the file.
+
+**Refused readings.** If the server says a saved reading is invalid, it moves to
+`payload/payloadData.refused.txt` so it cannot block the ones behind it. After
+fixing the cause, put them back with:
+
+```
+sudo systemctl stop dw_monitor
+cd /home/rpi/dw && python3 payload.py --requeue-refused
+sudo systemctl start dw_monitor
+```
+
+**Hangs.** If the program makes no progress for 15 minutes, systemd restarts it.
+
+**Tests.** `python3 -m unittest discover tests` needs no hardware or network.
+
 # Network reliability
 
 Our devices keep sampling and logging even when they are offline — unsent
@@ -456,6 +483,7 @@ lose power, radio or internet without losing readings.
    dest = !1a2b3c4d
    mode = only
    ```
+   With `mode = only` the device needs no API key; leave `[SECRETS]` as it is.
 3. Run `sudo bash tools/install.sh`, which installs the Meshtastic library when
    it sees that setting.
 
@@ -472,8 +500,10 @@ lose power, radio or internet without losing readings.
 Set `sleepinterval` to 900 (15 minutes) or more on mesh devices. Airtime is
 shared with everyone in range, and each relay repeats every message.
 
-With `mode = only` the device does not upload photos; they stay in `images/` on
-the SD card and nothing deletes them, so plan for collecting them.
+With `mode = only` the device never uploads photos. They stay in `images/` on the
+SD card until it reaches `imagecleanupstartpercent`, then the oldest are deleted.
+Collect them before that if you want them. In the other modes a photo is uploaded
+when wifi/LTE returns, and the server adds it to the reading the mesh delivered.
 
 ## The gateway
 Any always-on Linux machine with internet and its own Meshtastic node, such as a
@@ -485,15 +515,19 @@ sudo git clone https://github.com/Digital-Waters/WaterMonitorDevice.git /opt/Wat
 cd /opt/WaterMonitorDevice/gateway
 sudo python3 -m venv venv
 sudo venv/bin/pip install "meshtastic>=2.7.11,<3" requests
-sudo cp gateway.example.ini gateway.ini        # check the API address and radio port
+sudo cp gateway.example.ini gateway.ini        # set api_key; check the radio port
 sudo cp devices.example.csv devices.csv        # one line per device
-sudo chown -R meshgw: . && sudo chmod 600 devices.csv
+sudo chown -R meshgw: . && sudo chmod 600 gateway.ini
 sudo cp mesh_gateway.service /etc/systemd/system/
 sudo systemctl enable --now mesh_gateway
 ```
 
-`devices.csv` links each device's **node ID** to its serial number and API key.
-API keys never travel over the mesh. Edits are picked up without a restart.
+`gateway.ini` holds the gateway's own API key, which it uses for every device it
+serves. Create one key per gateway in the admin site. Restart the service after
+changing it.
+
+`devices.csv` links each device's **node ID** to its serial number. Edits are
+picked up without a restart. Every device must exist in the admin site.
 
 ```
 journalctl -u mesh_gateway -f                                  # watch it work

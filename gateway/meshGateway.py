@@ -40,10 +40,13 @@ REJECT_CODES = (400, 413, 422)
 MAX_RETRY_SECONDS = 3600
 TIMEOUT_SECONDS = 15
 OUTAGE_PAUSE_SECONDS = 30   # between attempts while the API is unreachable
+BAD_KEY_CODES = (401, 403)
+BAD_KEY_PAUSE_SECONDS = 300
+PLACEHOLDER_KEY = "YOUR_API_KEY_HERE"
 
 
 class Devices:
-    """devices.csv: node_id,device_code,api_key. Re-read whenever it changes."""
+    """devices.csv: node_id,device_code. Re-read whenever it changes."""
 
     def __init__(self, path):
         self.path, self.mtime, self.byNode = path, None, {}
@@ -56,28 +59,17 @@ class Devices:
         byNode = {}
         with open(self.path, newline="", encoding="utf-8-sig") as f:
             for row in csv.DictReader(f):
-                byNode[int(row["node_id"].strip()[-8:], 16)] = {
-                    "deviceCode": row["device_code"].strip(),
-                    "apiKey": row["api_key"].strip(),
-                }
+                byNode[int(row["node_id"].strip()[-8:], 16)] = row["device_code"].strip()
         self.byNode, self.mtime = byNode, mtime
         log.info(f"Loaded {len(byNode)} device(s) from {self.path}")
 
-    def _current(self):
+    def forNode(self, node):
+        """The serial of the device this node is fitted to, or None."""
         try:
             self._refresh()
         except (OSError, KeyError, ValueError, AttributeError) as e:
             log.error(f"Could not re-read {self.path}, using the last good copy: {e}")
-        return self.byNode
-
-    def forNode(self, node):
-        return self._current().get(node)
-
-    def apiKey(self, deviceCode):
-        for device in self._current().values():
-            if device["deviceCode"] == deviceCode:
-                return device["apiKey"]
-        return None
+        return self.byNode.get(node)
 
 
 class Inbox:
@@ -99,20 +91,22 @@ class Inbox:
                     node        TEXT NOT NULL,
                     received_at REAL NOT NULL,
                     pending     INTEGER,
+                    interval    INTEGER,
                     state       TEXT NOT NULL DEFAULT 'waiting',
                     attempts    INTEGER NOT NULL DEFAULT 0,
                     next_try    REAL NOT NULL DEFAULT 0,
                     note        TEXT,
                     PRIMARY KEY (device_code, captured))""")
 
-    def add(self, body, captured, node, pending):
+    def add(self, body, captured, node, pending, interval):
         """True if new, False if already held. On disk once this returns."""
         with self.lock, self.db:
             cursor = self.db.execute(
                 "INSERT OR IGNORE INTO readings "
-                "(device_code, captured, body, node, received_at, pending) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (body["deviceCode"], captured, json.dumps(body), node, time.time(), pending))
+                "(device_code, captured, body, node, received_at, pending, interval) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (body["deviceCode"], captured, json.dumps(body), node, time.time(),
+                 pending, interval))
             return cursor.rowcount == 1
 
     def due(self, now, limit=50):
@@ -126,6 +120,11 @@ class Inbox:
             self.db.execute(
                 "UPDATE readings SET state = ?, attempts = ?, next_try = ?, note = ? "
                 "WHERE rowid = ?", (state, attempts, nextTry, note, rowId))
+
+    def retryNow(self):
+        """Forget earlier delays; a restart usually means something was fixed."""
+        with self.lock, self.db:
+            self.db.execute("UPDATE readings SET next_try = 0 WHERE state = 'waiting'")
 
     def retryRejected(self):
         with self.lock, self.db:
@@ -141,6 +140,11 @@ class Inbox:
                 "ORDER BY device_code, state").fetchall()
 
 
+def _count(value):
+    """value if it is a sensible positive whole number, else None."""
+    return value if type(value) is int and 0 < value < 2 ** 31 else None
+
+
 def handleText(node, pkiEncrypted, text, devices, inbox, requirePki=True):
     """Process one text message. Returns the reply to send, or None.
 
@@ -150,35 +154,35 @@ def handleText(node, pkiEncrypted, text, devices, inbox, requirePki=True):
     if message is None:
         return None     # ordinary chat
     name = f"!{node:08x}"
-    device = devices.forNode(node)
-    if device is None:
+    deviceCode = devices.forNode(node)
+    if deviceCode is None:
         log.warning(f"Message from {name}, which is not in devices.csv; ignored")
         return None
     if requirePki and not pkiEncrypted:
         # Without PKI anyone holding the channel key could pose as this node.
         log.warning(f"Message from {name} was not PKI encrypted; ignored")
         return None
-    if message.get("d") != meshCodec.deviceTag(device["deviceCode"]):
-        log.error(f"{name} is listed as device {device['deviceCode']} but says it is "
+    if message.get("d") != meshCodec.deviceTag(deviceCode):
+        log.error(f"{name} is listed as device {deviceCode} but says it is "
                   f"'{message.get('d')}'. Was the modem moved? Ignored; fix devices.csv")
         return None
     if message.get("hi"):
         return meshCodec.encodeReply(time.time())
     try:
-        body = meshCodec.captureBody(message, device["deviceCode"])
+        body = meshCodec.captureBody(message, deviceCode)
     except ValueError as e:
         log.error(f"Unusable reading from {name}: {e}")
         return None
-    pending = message.get("n", 0)
-    isNew = inbox.add(body, message["t"], name, pending if isinstance(pending, int) else None)
-    log.info(f"{device['deviceCode']} {body['captureDateTime']} "
+    isNew = inbox.add(body, message["t"], name,
+                      _count(message.get("n")), _count(message.get("i")))
+    log.info(f"{deviceCode} {body['captureDateTime']} "
              f"{'saved' if isNew else 'already held, confirming again'}")
     return meshCodec.encodeReply(time.time(), ack=message["t"])
 
 
 class Uploader:
-    def __init__(self, inbox, devices, apiUrl, statusUrl=None, session=None):
-        self.inbox, self.devices = inbox, devices
+    def __init__(self, inbox, apiKey, apiUrl, statusUrl=None, session=None):
+        self.inbox, self.headers = inbox, {"x-api-key": apiKey}
         self.apiUrl, self.statusUrl = apiUrl, statusUrl
         self.session = session or requests.Session()
         self.pausedUntil = 0
@@ -193,14 +197,10 @@ class Uploader:
         for row in self.inbox.due(now):
             attempts = row["attempts"] + 1
             retryAt = now + min(MAX_RETRY_SECONDS, 30 * 2 ** min(attempts - 1, 10))
-            apiKey = self.devices.apiKey(row["device_code"])
-            if not apiKey:
-                self.inbox.mark(row["rowid"], "waiting", attempts, retryAt, "no API key in devices.csv")
-                continue
             try:
                 response = self.session.post(
                     self.apiUrl, data=row["body"], timeout=TIMEOUT_SECONDS,
-                    headers={"Content-Type": "application/json", "x-api-key": apiKey})
+                    headers={"Content-Type": "application/json", **self.headers})
             except requests.RequestException as e:
                 # The network is down, not this reading, so leave the others due.
                 log.warning(f"API unreachable, will retry: {type(e).__name__}")
@@ -211,30 +211,39 @@ class Uploader:
             if response.status_code in (200, 201):
                 self.inbox.mark(row["rowid"], "sent", attempts)
                 log.info(f"{label} uploaded ({response.status_code})")
-                latest[row["device_code"]] = (apiKey, row["pending"])
+                latest[row["device_code"]] = row
                 delivered += 1
                 continue
             note = f"{response.status_code} {response.text[:200]}"
+            if response.status_code in BAD_KEY_CODES:
+                # Our key, so every reading would get the same answer.
+                log.error(f"The API refused this gateway's API key; check gateway.ini: {note}")
+                self.inbox.mark(row["rowid"], "waiting", attempts, now, note)
+                self.pausedUntil = now + BAD_KEY_PAUSE_SECONDS
+                break
             if response.status_code in REJECT_CODES:
                 log.error(f"{label} REJECTED by the API, kept for review: {note}")
                 self.inbox.mark(row["rowid"], "rejected", attempts, note=note)
             else:
                 log.error(f"{label} not accepted yet, will retry: {note}")
                 self.inbox.mark(row["rowid"], "waiting", attempts, retryAt, note)
-        for deviceCode, (apiKey, pending) in latest.items():
-            self._checkIn(deviceCode, apiKey, pending)
+        for deviceCode, row in latest.items():
+            self._checkIn(deviceCode, row["pending"], row["interval"])
         return delivered
 
-    def _checkIn(self, deviceCode, apiKey, pending):
+    def _checkIn(self, deviceCode, pending, interval):
         """Check in for a device that cannot, so the admin site does not show it
         as offline. Best effort."""
         if not self.statusUrl:
             return
+        body = {"deviceCode": deviceCode, "syncStatus": "realtime", "via": "meshtastic",
+                "backlog": {"pendingRecords": pending or 0}}
+        if interval:
+            # Decides how long a silence counts as offline.
+            body["config"] = {"sleepIntervalSec": interval}
         try:
             response = self.session.post(
-                self.statusUrl, timeout=TIMEOUT_SECONDS, headers={"x-api-key": apiKey},
-                json={"deviceCode": deviceCode, "syncStatus": "realtime", "via": "meshtastic",
-                      "backlog": {"pendingRecords": pending or 0}})
+                self.statusUrl, timeout=TIMEOUT_SECONDS, headers=self.headers, json=body)
             if response.status_code not in (200, 201, 204):
                 log.warning(f"Check-in for {deviceCode} refused: {response.status_code}")
         except requests.RequestException as e:
@@ -277,6 +286,11 @@ def makeReceiver(devices, inbox, requirePki, channel):
 def run(config, inbox, devices):
     from pubsub import pub
 
+    apiKey = config.get("API", "api_key", fallback="").strip()
+    if apiKey in ("", PLACEHOLDER_KEY):
+        raise ValueError("set api_key in gateway.ini")
+    inbox.retryNow()
+
     lost = threading.Event()
     onReceive = makeReceiver(devices, inbox,
                              config.getboolean("RADIO", "require_pki", fallback=True),
@@ -287,7 +301,7 @@ def run(config, inbox, devices):
 
     pub.subscribe(onReceive, "meshtastic.receive")
     pub.subscribe(onLost, "meshtastic.connection.lost")
-    uploader = Uploader(inbox, devices, config["API"]["captures_url"].strip(),
+    uploader = Uploader(inbox, apiKey, config["API"]["captures_url"].strip(),
                         config.get("API", "status_url", fallback="").strip())
 
     iface = connect(config)

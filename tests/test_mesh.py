@@ -8,7 +8,6 @@ import logging
 import os
 import random
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -90,8 +89,10 @@ class FakeApi:
 
     def __init__(self):
         self.stored, self.posts, self.checkIns, self.answer = {}, 0, [], None
+        self.keys = set()
 
     def post(self, url, data=None, json=None, headers=None, timeout=None):
+        self.keys.add(headers["x-api-key"])
         if json is not None:
             self.checkIns.append(json)
             return types.SimpleNamespace(status_code=200, text="")
@@ -120,7 +121,7 @@ class MeshTest(unittest.TestCase):
         self.ntp.start()
         self.addCleanup(self.ntp.stop)
         with open("devices.csv", "w") as f:
-            f.write(f"node_id,device_code,api_key\n!{DEVICE:08x},{SERIAL},key1\n")
+            f.write(f"node_id,device_code\n!{DEVICE:08x},{SERIAL}\n")
         self.air = Air()
         self.device = FakeNode(self.air, DEVICE)
         self.devices = meshGateway.Devices("devices.csv")
@@ -140,7 +141,7 @@ class MeshTest(unittest.TestCase):
         self.receivers.append(only)
         pub.subscribe(only, "meshtastic.receive")
         self.addCleanup(pub.unsubscribe, only, "meshtastic.receive")
-        return inbox, meshGateway.Uploader(inbox, self.devices, "http://api", "http://status", self.api)
+        return inbox, meshGateway.Uploader(inbox, "gatewayKey", "http://api", "http://status", self.api)
 
     def queueReadings(self, count):
         for i in range(count):
@@ -154,7 +155,7 @@ class MeshTest(unittest.TestCase):
             q.close()
 
     def session(self, **extra):
-        return meshLink.runSession(self.device, comms(**extra), SERIAL, log)
+        return meshLink.runSession(self.device, comms(**extra), SERIAL, log, 900)
 
 
 class EndToEnd(MeshTest):
@@ -166,7 +167,10 @@ class EndToEnd(MeshTest):
         self.assertEqual(self.uploader.step(), 1)
         (body,) = self.api.stored.values()
         self.assertEqual(body, payload._buildCaptureBody(record, log))
-        self.assertEqual(self.api.checkIns[0]["deviceCode"], SERIAL)
+        (checkIn,) = self.api.checkIns
+        self.assertEqual((checkIn["deviceCode"], checkIn["config"]),
+                         (SERIAL, {"sleepIntervalSec": 900}))
+        self.assertEqual(self.api.keys, {"gatewayKey"})
 
     def test_lost_reading_is_kept_then_delivered(self):
         self.queueReadings(3)
@@ -289,12 +293,37 @@ class Uploads(MeshTest):
     def test_fixable_errors_are_retried(self):
         self.hold()
         now = time.time()
-        for code in (401, 404, 429, 500):
+        for code in (404, 429, 500):
             self.api.answer = code
             now += 4000
             self.uploader.step(now)
         self.api.answer = None
         self.assertEqual(self.uploader.step(now + 4000), 1)
+
+    def test_bad_gateway_key_stops_uploads_until_it_is_fixed(self):
+        self.hold(3)
+        self.api.answer = 401
+        now = time.time()
+        for second in range(0, 200, 2):
+            self.uploader.step(now + second)
+        self.assertEqual(self.api.posts, 1)
+        self.api.answer = None
+        self.assertEqual(self.uploader.step(now + 400), 3)
+
+    def test_restart_retries_at_once(self):
+        self.hold(2)
+        self.api.answer = 500
+        self.uploader.step()
+        self.assertEqual(self.inbox.due(time.time()), [])
+        self.inbox.retryNow()
+        self.assertEqual(len(self.inbox.due(time.time())), 2)
+
+    def test_gateway_will_not_start_without_its_key(self):
+        config = ConfigParser()
+        for key in ("", "YOUR_API_KEY_HERE"):
+            config.read_dict({"API": {"api_key": key, "captures_url": "x"}})
+            with self.assertRaisesRegex(ValueError, "api_key"):
+                meshGateway.run(config, self.inbox, self.devices)
 
     def test_invalid_reading_is_kept_and_can_be_retried(self):
         self.hold()
@@ -348,7 +377,7 @@ class Codec(unittest.TestCase):
     def test_largest_reading_fits(self):
         big = reading(water_temperature=-99.999, sensor_ph=14.999, sensor_orp=-1999.999,
                       sensor_conductivity=500000.123, water_rgba=dict.fromkeys("rgba", 255))
-        size = len(meshCodec.encodeReading(big, pending=99999, unsure=True))
+        size = len(meshCodec.encodeReading(big, pending=99999, unsure=True, interval=86400))
         self.assertLess(size, 160)
 
     def test_timestamps_survive_exactly(self):
@@ -385,15 +414,15 @@ class MainLoop(MeshTest):
 
     def setUp(self):
         super().setUp()
-        for name in ("cameraSensor", "imageToRGBA"):
-            p = mock.patch.dict(sys.modules, {name: types.ModuleType(name)})
-            p.start()
-            self.addCleanup(p.stop)
+        # imageToRGBA needs numpy and is not what is being tested.
+        sys.modules.setdefault("imageToRGBA", types.SimpleNamespace(
+            getRgbaFromImage=lambda path: {"r": 1, "g": 2, "b": 3, "a": 4}))
         import mainloop
         self.main = mainloop
         mainloop.log = log
         mainloop.secrets = {"apiURL": "http://api", "apiKey": "k", "statusURL": ""}
-        self.net = True
+        self.addCleanup(setattr, mainloop, "comms", None)
+        self.net, self.webStatus = True, 201
         self.web = []
 
         def post(session, url, data=None, headers=None, timeout=None, **kw):
@@ -401,16 +430,16 @@ class MainLoop(MeshTest):
                 raise requests.ConnectionError("no network")
             import json
             self.web.append(json.loads(data)["captureDateTime"])
-            return types.SimpleNamespace(status_code=201, text="", reason="", headers={})
+            return types.SimpleNamespace(status_code=self.webStatus, text="", reason="", headers={})
         for p in (mock.patch.object(requests.Session, "post", post),
                   mock.patch.object(meshLink, "send", self.fakeSend)):
             p.start()
             self.addCleanup(p.stop)
         self.sends = 0
 
-    def fakeSend(self, settings, deviceID, _log):
+    def fakeSend(self, settings, deviceID, interval, _log):
         self.sends += 1
-        return meshLink.runSession(self.device, settings, deviceID, log)
+        return meshLink.runSession(self.device, settings, deviceID, log, interval)
 
     def cycle(self, minute, settings):
         self.main.comms = settings
@@ -448,25 +477,62 @@ class MainLoop(MeshTest):
         self.assertEqual((self.web, payload.backlogCaptureTimes()), ([], []))
         self.assertEqual(len(self.inbox.due(time.time())), 1)
 
-    def test_bad_comms_section_leaves_the_config_file_alone(self):
-        text = ("[SECRETS]\napiurl = https://real/\napikey = REALKEY\n[GENERAL]\n"
-                "sleepinterval = 300\n[COMMS]\nmodem = meshtastic\n")
+    def test_reading_the_server_refuses_is_not_sent_by_mesh(self):
+        self.webStatus = 422
+        self.cycle(1, comms(mode="fallback"))
+        self.assertEqual((self.sends, len(payload.backlogCaptureTimes())), (0, 1))
+
+    def load(self, text):
         with open("waterMonitor.ini", "w") as f:
             f.write(text)
-        self.main.getConfig()
-        with open("waterMonitor.ini") as f:
-            self.assertEqual(f.read(), text)
+        self.main.getConfig(*self.main.configStore.load())
+
+    def test_bad_comms_section_leaves_wifi_working(self):
+        self.load("[SECRETS]\napiurl = https://real/\napikey = REALKEY\n[GENERAL]\n"
+                  "sleepinterval = 300\n[COMMS]\nmodem = meshtastic\n")
         self.assertIsNone(self.main.comms)
         self.assertEqual(self.main.secrets["apiKey"], "REALKEY")
 
+    def test_mesh_only_device_needs_no_api_key(self):
+        text = ("[SECRETS]\napiurl = https://real/\napikey = YOUR_API_KEY_HERE\n[GENERAL]\n"
+                "sleepinterval = 900\n[COMMS]\nmodem = Meshtastic\ndest = !526dce4c\nmode = {}\n")
+        self.load(text.format("only"))
+        self.assertEqual((self.main.configSource, self.main.comms["mode"], self.main.secrets),
+                         ("file", "only", None))
+        os.remove("waterMonitor.last-good.ini")
+        self.load(text.format("fallback"))      # this one does use wifi
+        self.assertEqual(self.main.configSource, "none")
+
+    def test_whole_cycle_stamps_time_from_the_mesh(self):
+        self.main.comms = comms(mode="only")
+        unsure = {"boot": "b", "mono": 5.0}
+        with mock.patch.multiple(
+                self.main, **{n: mock.Mock(__name__=n) for n in (
+                    "capturePhoto", "captureTemperature", "captureConductivity",
+                    "capturepH", "captureORP")}), \
+                mock.patch.object(self.main.imageCleanup, "run", mock.Mock(__name__="run")), \
+                mock.patch.object(deviceClock, "stamp", return_value=("2026-12-15T20:00:00+00:00", unsure)):
+            self.main.runCycle(SERIAL)
+        (row,) = self.inbox.due(time.time())
+        self.assertIn("2026-12-15T20:00:00", row["body"])
+        self.assertIn('"captureTimeUncertain": true', row["body"])
+
 
 class ChildProcess(MeshTest):
-    def test_missing_modem_or_hang_is_contained(self):
+    def test_missing_modem_is_contained(self):
         self.queueReadings(1)
-        self.assertFalse(meshLink.send(comms(port="/dev/nope"), SERIAL, log))
-        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("x", 1)):
-            self.assertFalse(meshLink.send(comms(), SERIAL, log))
+        self.assertFalse(meshLink.send(comms(port="/dev/nope"), SERIAL, 900, log))
         self.assertEqual(self.queued(), 1)
+
+    def test_hung_session_is_stopped_and_the_watchdog_stays_fed(self):
+        hang = [sys.executable, "-c", "import time; print('stuck', flush=True); time.sleep(60)"]
+        with mock.patch.object(meshLink.serviceWatchdog, "ping") as ping, \
+                mock.patch.object(meshLink.serviceWatchdog, "PING_EVERY_SECONDS", 0.3):
+            started = time.monotonic()
+            output, code = meshLink._runChild(hang, 3)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual((output.strip(), code), (b"stuck", None))
+        self.assertGreaterEqual(ping.call_count, 5)
 
 
 if __name__ == "__main__":

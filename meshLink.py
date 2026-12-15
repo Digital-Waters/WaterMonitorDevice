@@ -22,6 +22,7 @@ import time
 
 import deviceClock
 import meshCodec
+import serviceWatchdog
 
 QUEUE_FILE = os.path.join("payload", "meshQueue.db")
 MODES = ("fallback", "always", "only")
@@ -164,22 +165,39 @@ def dropUploaded(stillInBacklog, log):
         log.error(f"Could not tidy the mesh queue: {e}")
 
 
-def send(comms, deviceID, log):
-    """Run one radio session in a child process. Never raises, never hangs."""
-    args = [sys.executable, os.path.abspath(__file__), json.dumps(comms), deviceID]
+def _runChild(args, limit):
+    """(output, exit code), the code being None if it had to be stopped. Keeps
+    telling systemd we are alive, since a session can take many minutes."""
+    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    deadline = time.monotonic() + limit
+    while True:
+        serviceWatchdog.ping()
+        left = max(0.0, deadline - time.monotonic())
+        try:
+            output, _ = process.communicate(
+                timeout=min(left, serviceWatchdog.PING_EVERY_SECONDS))
+            return output, process.returncode
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                process.kill()
+                return process.communicate()[0], None
+
+
+def send(comms, deviceID, interval, log):
+    """Run one radio session in a child process. Never raises, never hangs.
+    interval (seconds between readings) tells the server when to expect us."""
+    args = [sys.executable, os.path.abspath(__file__), json.dumps(comms), deviceID,
+            str(interval)]
     # Longest honest run: connect, a full session, one last ask of every gateway.
     limit = (CONNECT_SECONDS + SESSION_SECONDS + 60
              + comms["ackTimeout"] * len(comms["gateways"]))
     output, failure = b"", None
     try:
-        result = subprocess.run(
-            args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            timeout=limit)
-        output = result.stdout
-        if result.returncode != 0:
-            failure = f"exit code {result.returncode}"
-    except subprocess.TimeoutExpired as e:
-        output, failure = e.stdout, "timed out and was stopped"
+        output, exitCode = _runChild(args, limit)
+        if exitCode is None:
+            failure = "timed out and was stopped"
+        elif exitCode != 0:
+            failure = f"exit code {exitCode}"
     except Exception as e:
         failure = str(e)
     for line in (output or b"").decode("utf-8", "replace").splitlines():
@@ -242,7 +260,7 @@ class GatewayLink:
         return None
 
 
-def runSession(iface, comms, deviceID, log, sessionSeconds=SESSION_SECONDS):
+def runSession(iface, comms, deviceID, log, interval=None, sessionSeconds=SESSION_SECONDS):
     """Deliver queued readings. True if nothing that was tried went unanswered."""
     started = time.monotonic()
     meshQueue = MeshQueue()
@@ -264,7 +282,7 @@ def runSession(iface, comms, deviceID, log, sessionSeconds=SESSION_SECONDS):
             try:
                 text = meshCodec.encodeReading(
                     record, pending=meshQueue.count() - 1,
-                    unsure=deviceClock.UNSURE_KEY in record)
+                    unsure=deviceClock.UNSURE_KEY in record, interval=interval)
                 captured = meshCodec.captureEpoch(record["capture_datetime"])
             except (KeyError, TypeError, ValueError) as e:
                 log.error(f"Queued reading {rowId} cannot be sent, setting aside: {e}")
@@ -288,7 +306,7 @@ def _childMain():
     logging.basicConfig(stream=sys.stdout, level=logging.WARNING, format="%(message)s")
     log = logging.getLogger("meshLink")
     log.setLevel(logging.INFO)
-    comms, deviceID = json.loads(sys.argv[1]), sys.argv[2]
+    comms, deviceID, interval = json.loads(sys.argv[1]), sys.argv[2], int(sys.argv[3])
     try:
         from meshtastic.serial_interface import SerialInterface
     except ImportError as e:
@@ -301,7 +319,7 @@ def _childMain():
     try:
         iface = SerialInterface(devPath=comms["port"], noNodes=True,
                                 timeout=CONNECT_SECONDS)
-        return 0 if runSession(iface, comms, deviceID, log) else 1
+        return 0 if runSession(iface, comms, deviceID, log, interval) else 1
     except Exception as e:
         log.error(f"Mesh session failed: {type(e).__name__}: {e}")
         return 4

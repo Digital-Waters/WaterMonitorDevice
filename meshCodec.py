@@ -9,13 +9,14 @@ Device -> gateway, a reading:
     t  capture time (epoch)    T  water temperature    p  pH
     o  ORP                     c  conductivity         w  [r, g, b, a]
     n  readings queued on the device
+    i  seconds between readings
     u  1 if the capture time could not be verified
 Device -> gateway, asking for the time:  {"v":1,"d":"ef12","hi":1}
 Gateway -> device:                       {"v":1,"ack":<t>,"now":<epoch>}
                                          ("ack" is absent when answering "hi")
 
-The full serial and API key are never sent. The gateway looks both up from the
-sending node's ID and uses "d" to catch a modem moved to a different box.
+The full serial is never sent: the gateway looks it up from the sending node's
+ID, and uses "d" to catch a modem moved to a different box.
 """
 import json
 import math
@@ -54,7 +55,7 @@ def captureEpoch(captureDatetime):
     return int(epoch) if epoch == int(epoch) else round(epoch, 6)
 
 
-def encodeReading(record, pending=0, unsure=False):
+def encodeReading(record, pending=0, unsure=False, interval=None):
     """Message text for one payloadData record. Raises ValueError if the record
     cannot be sent."""
     message = {
@@ -71,6 +72,8 @@ def encodeReading(record, pending=0, unsure=False):
         message['w'] = [int(rgba[k]) for k in 'rgba']
     if pending:
         message['n'] = pending
+    if interval:
+        message['i'] = interval
     if unsure:
         message['u'] = 1
 

@@ -5,6 +5,7 @@ import time
 import sensorHealth
 
 base_dir = '/sys/bus/w1/devices/'
+DS18B20_MAX_READS = 10  # a faulty probe may never return a valid checksum
 
 # Health of the latest read, reported in the device status (see sensorHealth).
 lastStatus = None
@@ -16,16 +17,33 @@ def _read_temp_raw(device_file):
     return lines
 
 
+def _is_all_zeros(line):
+    """True when every byte the probe sent is 00. That means the data line is stuck
+    low (loose or shorted wire), yet it passes the checksum and reads as 0.0 C. A
+    real 0.0 C reading always has other bytes set."""
+    data = line.split(':')[0].split()
+    return bool(data) and all(byte == '00' for byte in data)
+
+
 # Each reader returns (temp_c or None, sensorHealth status).
 def _read_ds18b20(log):
     try:
         device_folder = glob.glob(base_dir + '28*')[0]
         device_file = device_folder + '/w1_slave'
 
-        lines = _read_temp_raw(device_file)
-        while lines[0].strip()[-3:] != 'YES':
-            time.sleep(0.2)
+        problem = None
+        for _ in range(DS18B20_MAX_READS):
             lines = _read_temp_raw(device_file)
+            if not lines or lines[0].strip()[-3:] != 'YES':
+                problem = "DS18B20 checksum never valid"
+            elif _is_all_zeros(lines[0]):
+                problem = "DS18B20 sent only zeros; check its wiring"
+            else:
+                break
+            time.sleep(0.2)
+        else:
+            log.warning(f"No valid reading in {DS18B20_MAX_READS} attempts: {problem}")
+            return None, sensorHealth.error(problem)
         equals_pos = lines[1].find('t=')
         if equals_pos != -1:
             temp_c = float(lines[1][equals_pos + 2:]) / 1000.0
