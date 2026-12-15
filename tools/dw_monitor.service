@@ -24,6 +24,9 @@ ExecStartPre=/bin/chmod -R u+rwX,g+rwX /home/rpi/dw/payload /home/rpi/dw/images
 ExecStart=/usr/bin/bash /home/rpi/dw/dw_startup.sh
 Restart=always
 RestartSec=3
+# Restart the program if it stops reporting progress (see serviceWatchdog.py).
+WatchdogSec=15min
+NotifyAccess=main
 
 [Install]
 WantedBy=multi-user.target

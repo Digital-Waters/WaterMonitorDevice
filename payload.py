@@ -5,6 +5,7 @@ from requests_toolbelt.multipart.encoder import MultipartEncoder
 from datetime import datetime, timezone
 
 import deviceStatus
+import serviceWatchdog
 
 
 # The device's payloadData still uses the historical snake_case keys, but the v2
@@ -19,6 +20,15 @@ _OPTIONAL_FIELD_MAP = {
     'sensor_orp':          'orp',
     'sensor_conductivity': 'conductivity',
 }
+
+
+# Outcome of trying to upload one capture.
+SENT = "sent"
+RETRY = "retry"       # network, server, API key or unregistered device: try later
+REFUSED = "refused"   # the server says this capture itself is invalid
+
+_TOO_LARGE = 413
+_REFUSED_CODES = (400, 422, _TOO_LARGE)
 
 
 def _isSuccess(statusCode):
@@ -110,33 +120,37 @@ def _retryLoop(doPost, log, maxRetries):
     A 4xx/5xx is a definitive answer (validation, auth, unknown device, oversized
     image) that a retry will not change, so we log the detail and stop. Only a
     transient connection/timeout is worth another attempt.
+
+    Returns (outcome, status code), the code being None if there was no answer.
     """
     for attempt in range(1, maxRetries + 1):
+        serviceWatchdog.ping()
         try:
             log.info(f"Upload attempt {attempt} of {maxRetries}")
             response = doPost()
 
             if _isSuccess(response.status_code):
                 log.info(f"Successfully uploaded capture to API ({response.status_code})")
-                return True
+                return SENT, response.status_code
 
             log.error(f"Upload failed: {response.status_code} - {response.reason}")
             log.error(f"Response Text: {response.text}")
             log.error(f"Response Headers: {response.headers}")
-            return False
+            refused = response.status_code in _REFUSED_CODES
+            return (REFUSED if refused else RETRY), response.status_code
 
         except (requests.ConnectionError, requests.Timeout) as e:
             log.warning(f"Network error on attempt {attempt}: {e}")
 
         except requests.RequestException as e:
             log.error(f"Request exception: {e}")
-            return False
+            return RETRY, None
 
         except Exception as e:
             log.error(f"Unexpected exception during upload: {e}")
-            return False
+            return RETRY, None
 
-    return False
+    return RETRY, None
 
 
 def _postCapture(session, url, apiKey, body, imagePath, log, maxRetries, timeoutSeconds):
@@ -149,6 +163,8 @@ def _postCapture(session, url, apiKey, body, imagePath, log, maxRetries, timeout
     Posts go through the shared `session` so the TCP connection and TLS handshake
     are reused across every capture in a backlog drain instead of being rebuilt
     per request.
+
+    Returns SENT, RETRY or REFUSED.
     """
     if imagePath is None:
         def doPost():
@@ -156,7 +172,7 @@ def _postCapture(session, url, apiKey, body, imagePath, log, maxRetries, timeout
             return session.post(
                 url, data=json.dumps(body), headers=headers, timeout=timeoutSeconds
             )
-        return _retryLoop(doPost, log, maxRetries)
+        return _retryLoop(doPost, log, maxRetries)[0]
 
     log.info(f"Uploading capture with image: {imagePath}")
     try:
@@ -175,7 +191,11 @@ def _postCapture(session, url, apiKey, body, imagePath, log, maxRetries, timeout
                 return session.post(
                     url, data=m, headers=headers, timeout=timeoutSeconds
                 )
-            return _retryLoop(doPost, log, maxRetries)
+            outcome, statusCode = _retryLoop(doPost, log, maxRetries)
+        if statusCode == _TOO_LARGE:
+            log.error("Photo is too large for the server; uploading the reading without it.")
+            return _postCapture(session, url, apiKey, body, None, log, maxRetries, timeoutSeconds)
+        return outcome
     except OSError as fileError:
         # The image vanished between the existence check and open(), or is
         # otherwise unreadable. Fall back to an imageless upload so one bad image
@@ -188,7 +208,10 @@ def uploadPayload(payloadData, log, secrets, fromFile, maxRetries=3, session=Non
                   lastCapture=None, deviceConfig=None):
     """lastCapture (sensor snapshot) and deviceConfig (current settings) are
     reported in the device status for a live capture (see deviceStatus).
-    Unused for backlog replays."""
+    Unused for backlog replays.
+
+    Returns SENT, RETRY or REFUSED. A live capture that was not sent has been
+    added to the backlog."""
     url = secrets["apiURL"]
     apiKey = secrets["apiKey"]
     timeoutSeconds = 15  # network timeout so we don't hang
@@ -204,7 +227,7 @@ def uploadPayload(payloadData, log, secrets, fromFile, maxRetries=3, session=Non
         body = _buildCaptureBody(payloadData, log)
         imagePath = _resolveImagePath(payloadData, log)
 
-        uploaded = _postCapture(
+        outcome = _postCapture(
             session, url, apiKey, body, imagePath, log, maxRetries, timeoutSeconds
         )
 
@@ -216,7 +239,7 @@ def uploadPayload(payloadData, log, secrets, fromFile, maxRetries=3, session=Non
                 session, secrets, log, body['deviceCode'], lastCapture, deviceConfig
             )
 
-        if uploaded:
+        if outcome == SENT:
             # Only a live capture drains the backlog; a backlog replay (fromFile)
             # must not recurse into another drain. Hand the same session down so
             # the whole drain rides one connection.
@@ -225,7 +248,7 @@ def uploadPayload(payloadData, log, secrets, fromFile, maxRetries=3, session=Non
                     uploadSavedPayloads(log, secrets, session=session, reporter=reporter)
                 except Exception as e:
                     log.error(f"Error draining saved payloads: {e}")
-            return True
+            return outcome
 
         if not fromFile:
             savePayload(payloadData, log)
@@ -235,7 +258,7 @@ def uploadPayload(payloadData, log, secrets, fromFile, maxRetries=3, session=Non
                 reporter.queued(_pendingSummary(_readBacklog()[0]))
             except Exception as e:
                 log.error(f"Error reporting queued status: {e}")
-        return False
+        return outcome
     finally:
         if ownsSession:
             session.close()
@@ -245,6 +268,9 @@ BACKLOG_FILE = os.path.join("payload", "payloadData.txt")
 # Lines that could not be parsed are moved here rather than deleted, so nothing
 # is silently lost and they can be inspected or recovered by hand.
 REJECTED_FILE = os.path.join("payload", "payloadData.rejected.txt")
+# Readable captures that the server refused as invalid, one JSON object per line:
+# {"refusedAt": ..., "capture": {...}}. See requeueRefused().
+REFUSED_FILE = os.path.join("payload", "payloadData.refused.txt")
 
 
 # The backlog is one JSON object per line, appended on a device that can lose
@@ -343,6 +369,46 @@ def _pendingSummary(logs):
     return [(p.get('capture_datetime'), _recordBytes(p)) for p in logs]
 
 
+def _setAsideRefused(record, log):
+    """Keep a capture the server refused, out of the way of the backlog."""
+    line = json.dumps({"refusedAt": datetime.now(timezone.utc).isoformat(), "capture": record})
+    with open(REFUSED_FILE, 'a', encoding='utf-8') as f:
+        f.write(line + '\n')
+        _syncToDisk(f)
+    log.error(f"Server refused the capture from {record.get('capture_datetime')}; "
+              f"moved it to {REFUSED_FILE} so the rest can upload.")
+
+
+def _readRefused():
+    """Every capture in REFUSED_FILE, skipping lines torn by a power cut."""
+    captures = []
+    if os.path.exists(REFUSED_FILE):
+        with open(REFUSED_FILE, 'r', encoding='utf-8', errors='replace') as f:
+            for line in f:
+                record, _ = _parseBacklogLine(line)
+                if record and isinstance(record.get("capture"), dict):
+                    captures.append(record["capture"])
+    return captures
+
+
+def requeueRefused(log):
+    """Put refused captures back in the backlog, once the cause is fixed. The old
+    file is renamed, not deleted."""
+    captures = _readRefused()
+    for capture in captures:
+        savePayload(capture, log)
+    if captures:
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')
+        os.replace(REFUSED_FILE, f"{REFUSED_FILE}.requeued-{stamp}")
+    return len(captures)
+
+
+def unsentImages():
+    """Image paths that have not reached the server yet (see imageCleanup)."""
+    records = _readBacklog()[0] + _readRefused()
+    return [r["image"] for r in records if r.get("image")]
+
+
 def savePayload(payload, log):
     os.makedirs(os.path.dirname(BACKLOG_FILE), exist_ok=True)
 
@@ -397,17 +463,24 @@ def uploadSavedPayloads(log, secrets, session=None, reporter=None):
 
         # Drain oldest-first, stopping at the first failure (network most likely
         # dropped again); everything from that point stays queued in order.
-        uploadedCount = 0
+        # A live capture was accepted just before this, so the server is working:
+        # if it refuses a saved one, that capture is at fault and is set aside.
+        handledCount = 0
         for payload in logs:
-            if uploadPayload(payload, log, secrets, fromFile=True, session=session):
+            outcome = uploadPayload(payload, log, secrets, fromFile=True, session=session)
+            if outcome == RETRY:
+                break
+            if outcome == REFUSED:
+                _setAsideRefused(payload, log)
+                if reporter:
+                    reporter.recordRefused()
+            else:
                 log.info(f"Payload uploaded successfully: {payload.get('deviceID')}")
-                uploadedCount += 1
                 if reporter:
                     reporter.recordSent()
-            else:
-                break
+            handledCount += 1
 
-        remaining = logs[uploadedCount:]
+        remaining = logs[handledCount:]
 
         # Rewrite the backlog exactly once, with only what is left. The previous
         # code rewrote the entire file after every single success -> O(n^2) SD
@@ -415,7 +488,7 @@ def uploadSavedPayloads(log, secrets, session=None, reporter=None):
         # checkpointing for speed; if power is lost mid-drain the already-sent
         # records simply replay next time and v2 answers them idempotently
         # (200 == already stored), so no data is lost or duplicated.
-        if uploadedCount > 0:
+        if handledCount > 0:
             _writeBacklog(remaining)
 
         if not remaining:
@@ -432,3 +505,13 @@ def uploadSavedPayloads(log, secrets, session=None, reporter=None):
     finally:
         if ownsSession:
             session.close()
+
+
+if __name__ == "__main__":
+    import logging
+    import sys
+    logging.basicConfig(level=logging.WARNING, format="%(message)s")
+    if sys.argv[1:] == ["--requeue-refused"]:
+        print(f"{requeueRefused(logging.getLogger())} capture(s) put back in the backlog")
+    else:
+        print("Usage: python3 payload.py --requeue-refused   (stop dw_monitor first)")

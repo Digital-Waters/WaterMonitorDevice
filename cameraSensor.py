@@ -34,7 +34,7 @@ def setLED(state):
     try:
         GPIO.output(PIN17, state)
     except (OSError, ValueError, RuntimeError) as error:
-        log.error(f"In setLED(). GPIO Error: {error}")
+        logging.getLogger('DWLogger').error(f"In setLED(). GPIO Error: {error}")
 
 
 def captureCameraImage(log, deviceID):
@@ -64,14 +64,13 @@ def captureCameraImage(log, deviceID):
             # Uncomment for smaller rez image focused on center.
             cropImage(imagePath)
 
-            # Turn off the Red LED after capturing the image
-            setLED(GPIO.LOW)
-
         except (OSError, ValueError, RuntimeError) as error:
             log.error(f"In captureCameraImage(). Error saving image: {error}")
             return None
 
         finally:
+            # Always turn the Red LED off, even when the capture failed
+            setLED(GPIO.LOW)
             picam2.stop()
             return str(imagePath)
 
