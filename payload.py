@@ -4,6 +4,7 @@ import json
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 from datetime import datetime, timezone
 
+import deviceClock
 import deviceStatus
 
 
@@ -343,6 +344,11 @@ def _pendingSummary(logs):
     return [(p.get('capture_datetime'), _recordBytes(p)) for p in logs]
 
 
+def backlogCaptureTimes():
+    """Capture times still waiting in the backlog, as originally recorded."""
+    return [p.get('capture_datetime') for p in _readBacklog()[0]]
+
+
 def savePayload(payload, log):
     os.makedirs(os.path.dirname(BACKLOG_FILE), exist_ok=True)
 
@@ -399,6 +405,9 @@ def uploadSavedPayloads(log, secrets, session=None, reporter=None):
         # dropped again); everything from that point stays queued in order.
         uploadedCount = 0
         for payload in logs:
+            # Correct the time of anything captured before the clock was known
+            # (mesh devices only; other records pass through untouched).
+            payload = deviceClock.restamp(payload)
             if uploadPayload(payload, log, secrets, fromFile=True, session=session):
                 log.info(f"Payload uploaded successfully: {payload.get('deviceID')}")
                 uploadedCount += 1

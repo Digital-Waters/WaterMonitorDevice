@@ -18,7 +18,9 @@
 #   sudo bash tools/install.sh
 # (Re-execs itself under sudo if you forget. Set INSTALL_CAMERA=0 to skip the
 #  camera step on a device with no camera attached. Set KEEP_ONBOARD_WIFI=1 to
-#  leave the onboard radio on as a fallback instead of disabling it.)
+#  leave the onboard radio on as a fallback instead of disabling it. Set
+#  INSTALL_MESHTASTIC=1 to install Meshtastic support; it is also installed when
+#  the device's waterMonitor.ini already selects the meshtastic modem.)
 
 set -euo pipefail
 
@@ -54,6 +56,13 @@ UNITS_TO_ENABLE=(dw_monitor.service dw_netwatch.timer)
 #   smbus2 -> Atlas EZO probes   requests/toolbelt -> payload.py
 APT_PKGS=(python3 python3-pip git wget rfkill python3-picamera2 python3-pil python3-spidev)
 PIP_PKGS=(requests requests-toolbelt smbus2)
+# Only needed on devices with a Meshtastic modem (meshLink.py).
+MESHTASTIC_PKG="meshtastic>=2.7.11,<3"
+INSTALL_MESHTASTIC="${INSTALL_MESHTASTIC:-auto}"
+if [ "$INSTALL_MESHTASTIC" = "1" ] || { [ "$INSTALL_MESHTASTIC" = "auto" ] \
+    && grep -qiE '^[[:space:]]*modem[[:space:]]*=[[:space:]]*meshtastic' "$DW_DIR/waterMonitor.ini" 2>/dev/null; }; then
+    PIP_PKGS+=("$MESHTASTIC_PKG")
+fi
 
 # Arducam Pivariety camera. The distro's libcamera-apps does NOT drive this
 # camera -- it needs Arducam's own libcamera build + kernel driver. We invoke
@@ -248,8 +257,9 @@ fi
 # on GPIO17 -- the device keeps uploading, just with no image.
 #   video -> camera (/dev/video*, /dev/media*, /dev/dma_heap)  gpio -> LED
 #   i2c   -> Atlas EZO probes                                  spi  -> sensor board
-say "Granting $DW_USER access to the camera, GPIO, I2C and SPI"
-for g in video gpio i2c spi; do
+#   dialout -> USB serial (Meshtastic modem)
+say "Granting $DW_USER access to the camera, GPIO, I2C, SPI and USB serial"
+for g in video gpio i2c spi dialout; do
     if ! getent group "$g" >/dev/null; then
         info "group '$g' does not exist on this image; skipping"
     elif id -nG "$DW_USER" | tr ' ' '\n' | grep -qx "$g"; then

@@ -1,4 +1,5 @@
 import os
+import shutil
 import time
 from datetime import datetime, timezone
 import logging
@@ -14,6 +15,8 @@ from configparser import ConfigParser
 import configWriter
 import imageToRGBA
 import sensorHealth
+import deviceClock
+import meshLink
 
 
 interval = 5  # Set interval in seconds
@@ -27,6 +30,7 @@ payloadData = {}
 sensorStatus = {}  # per-sensor health for the latest capture, see sensorHealth
 logFile = 'waterDeviceLog.txt'
 apikey = ""
+comms = None  # Meshtastic settings, or None when no mesh modem is configured
 
 # Function to get device ID dynamically from /proc/cpuinfo
 def load_device_id():
@@ -41,15 +45,22 @@ def load_device_id():
         raise RuntimeError("Failed to load device ID") from e
 
 def getConfig(): 
-    global interval, sensors, secrets
+    global interval, sensors, secrets, comms
     config = ConfigParser(interpolation=None)
 
     try:
         config.read("waterMonitor.ini")
         interval = int(config["GENERAL"]["sleepInterval"])
         secrets = config["SECRETS"]
+        comms = meshLink.parseComms(config, log)
         log.info("successfully parsed the config file!")
     except:
+        # createConfig() overwrites the file, which holds this device's API key,
+        # so keep a copy of whatever was there.
+        if os.path.exists("waterMonitor.ini"):
+            backup = f"waterMonitor.ini.bad-{int(time.time())}"
+            shutil.copy2("waterMonitor.ini", backup)
+            log.error(f"waterMonitor.ini is not usable; saved a copy as {backup}")
         configWriter.createConfig()
         getConfig()
         log.error("error parsing config file, will use default values!")
@@ -79,6 +90,13 @@ def main():
             # UTC, so sending local Pi time (no offset) would store the wrong
             # instant if the device's clock is not on UTC.
             payloadData['capture_datetime'] = datetime.now(timezone.utc).isoformat()
+            if comms:
+                # A mesh-only device has no NTP; see deviceClock.
+                stamp, unsure = deviceClock.stamp()
+                payloadData['capture_datetime'] = stamp
+                payloadData.pop(deviceClock.UNSURE_KEY, None)
+                if unsure:
+                    payloadData[deviceClock.UNSURE_KEY] = unsure
             
             log.info(f"Config file apiurl: {secrets}")
     
@@ -199,8 +217,31 @@ def sendDataPayload():
     }
     # Current settings, so the server knows how often to expect this device.
     deviceConfig = {"sleepIntervalSec": interval}
-    payload.uploadPayload(payloadData, log, secrets, fromFile=False,
-                          lastCapture=lastCapture, deviceConfig=deviceConfig)
+
+    # Mesh only: there is no internet, so don't try HTTP or fill its backlog.
+    # If the mesh queue can't be written, save to the backlog instead.
+    if comms and comms["mode"] == "only":
+        if not meshLink.enqueue(payloadData, log):
+            payload.savePayload(payloadData, log)
+        meshLink.send(comms, payloadData['deviceID'], log)
+        return
+
+    uploaded = payload.uploadPayload(payloadData, log, secrets, fromFile=False,
+                                     lastCapture=lastCapture, deviceConfig=deviceConfig)
+    if not comms:
+        return
+
+    if comms["mode"] == "always":
+        meshLink.enqueue(payloadData, log)
+        meshLink.send(comms, payloadData['deviceID'], log)
+    elif uploaded:
+        # Wifi/LTE works, so leave the mesh quiet and forget what wifi delivered.
+        meshLink.dropUploaded(payload.backlogCaptureTimes(), log)
+    else:
+        # The full reading and its photo are in the wifi backlog; also send the
+        # measurements over the mesh now.
+        meshLink.enqueue(payloadData, log, inBacklog=True)
+        meshLink.send(comms, payloadData['deviceID'], log)
 
 if __name__ == "__main__":
     log = initlog()

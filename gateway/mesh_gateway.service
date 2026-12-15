@@ -1,0 +1,18 @@
+[Unit]
+Description=Digital Waters Meshtastic gateway
+Wants=network-online.target
+After=network-online.target time-sync.target
+# Keep trying forever, e.g. while the radio is unplugged.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=meshgw
+WorkingDirectory=/opt/WaterMonitorDevice/gateway
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/WaterMonitorDevice/gateway/venv/bin/python meshGateway.py gateway.ini
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

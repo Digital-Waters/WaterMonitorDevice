@@ -1,3 +1,11 @@
 # Python bytecode cache
 __pycache__/
 *.py[cod]
+
+# Mesh gateway: local settings, API keys and data
+gateway/gateway.ini
+gateway/devices.csv
+gateway/inbox.db*
+gateway/venv/
+# Backups of an unusable config; these hold the device's API key
+waterMonitor.ini.bad-*
