@@ -1,3 +1,6 @@
 # Python bytecode cache
 __pycache__/
 *.py[cod]
+
+# Copy of the device config; holds its API key
+waterMonitor.last-good.ini*

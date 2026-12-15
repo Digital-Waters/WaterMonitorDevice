@@ -5,6 +5,7 @@ import time
 import sensorHealth
 
 base_dir = '/sys/bus/w1/devices/'
+DS18B20_MAX_READS = 10  # a faulty probe may never return a valid checksum
 
 # Health of the latest read, reported in the device status (see sensorHealth).
 lastStatus = None
@@ -22,10 +23,14 @@ def _read_ds18b20(log):
         device_folder = glob.glob(base_dir + '28*')[0]
         device_file = device_folder + '/w1_slave'
 
-        lines = _read_temp_raw(device_file)
-        while lines[0].strip()[-3:] != 'YES':
-            time.sleep(0.2)
+        for _ in range(DS18B20_MAX_READS):
             lines = _read_temp_raw(device_file)
+            if lines and lines[0].strip()[-3:] == 'YES':
+                break
+            time.sleep(0.2)
+        else:
+            log.warning(f"DS18B20 gave no valid reading in {DS18B20_MAX_READS} attempts.")
+            return None, sensorHealth.error("DS18B20 checksum never valid")
         equals_pos = lines[1].find('t=')
         if equals_pos != -1:
             temp_c = float(lines[1][equals_pos + 2:]) / 1000.0

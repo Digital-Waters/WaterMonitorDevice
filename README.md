@@ -272,6 +272,33 @@ sudo systemctl restart myscript.service
 sudo systemctl disable myscript.service
 ```
 
+# Storage and recovery
+**Photos.** Before each capture the device checks how full the SD card is. At 80%
+it deletes the oldest uploaded photos until the card is at 70%. Photos still
+waiting to upload are deleted only if that is not enough, and their readings
+still upload. Change the limits with `imagecleanupstartpercent` and
+`imagecleanupstoppercent` in `waterMonitor.ini`. Usage and deletions are logged
+and reported in the device status.
+
+**Config.** The program never writes to `waterMonitor.ini`. It keeps a copy of the
+last version that worked in `waterMonitor.last-good.ini` and runs from that if the
+file is broken or missing. With neither, it keeps sampling and saves readings
+until the file is fixed. Restart the service after editing the file.
+
+**Refused readings.** If the server says a saved reading is invalid, it moves to
+`payload/payloadData.refused.txt` so it cannot block the ones behind it. After
+fixing the cause, put them back with:
+
+```
+sudo systemctl stop dw_monitor
+cd /home/rpi/dw && python3 payload.py --requeue-refused
+sudo systemctl start dw_monitor
+```
+
+**Hangs.** If the program makes no progress for 15 minutes, systemd restarts it.
+
+**Tests.** `python3 -m unittest discover tests` needs no hardware or network.
+
 # Network reliability
 
 Our devices keep sampling and logging even when they are offline — unsent

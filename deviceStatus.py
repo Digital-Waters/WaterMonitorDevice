@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 
 import requests
 
+import imageCleanup
+
 
 # Device status reporting. Every capture cycle the device also POSTs a small
 # status to the server (POST /api/v1/devices/status), which keeps one row per
@@ -181,6 +183,7 @@ def collectHealth():
         "softwareVersion": _softwareVersionString(),
         "uptimeSec": _uptimeSeconds(),
         "diskFreeMB": _diskFreeMB(),
+        **imageCleanup.summary(),
         "cpuTempC": _cpuTempC(),
         "throttled": _throttled(),
         "networkInterface": interface,
@@ -256,6 +259,11 @@ class StatusReporter:
             self.lastProgressSent = self.sent
             self.lastProgressTime = time.monotonic()
             self._send("in_progress")
+
+    def recordRefused(self):
+        """The next backlog record was refused and set aside: no longer pending,
+        but not counted as synced either."""
+        del self.pending[self.sent:self.sent + 1]
 
     def finished(self, complete):
         self._countSynced(self.sent)
