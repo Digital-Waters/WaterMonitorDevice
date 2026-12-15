@@ -334,6 +334,23 @@ class Hardware(TempDir):
                                    side_effect=[["NO\n", "t=1\n"], ["YES\n", "t=12375\n"]]):
                 self.assertEqual(temperatureSensor._read_ds18b20(log)[0], 12.375)
 
+    def test_all_zero_reply_is_a_fault_not_freezing_water(self):
+        zeros = ["00 00 00 00 00 00 00 00 00 : crc=00 YES\n", "00 00 00 00 00 00 00 00 00 t=0\n"]
+        freezing = ["00 00 4b 46 7f ff 0c 10 ea : crc=ea YES\n", "00 00 4b 46 7f ff 0c 10 ea t=0\n"]
+        with mock.patch.object(temperatureSensor.glob, "glob", return_value=["28-x"]), \
+                mock.patch.object(temperatureSensor.time, "sleep"):
+            with mock.patch.object(temperatureSensor, "_read_temp_raw", return_value=zeros) as read:
+                value, status = temperatureSensor._read_ds18b20(log)
+                self.assertIsNone(value)
+                self.assertEqual(status["status"], temperatureSensor.sensorHealth.ERROR)
+                self.assertIn("zeros", str(status))
+                self.assertEqual(read.call_count, temperatureSensor.DS18B20_MAX_READS)
+            with mock.patch.object(temperatureSensor, "_read_temp_raw", return_value=freezing):
+                self.assertEqual(temperatureSensor._read_ds18b20(log)[0], 0.0)
+            # A brief glitch recovers within the same capture.
+            with mock.patch.object(temperatureSensor, "_read_temp_raw", side_effect=[zeros, freezing]):
+                self.assertEqual(temperatureSensor._read_ds18b20(log)[0], 0.0)
+
     def test_led_goes_off_when_a_photo_fails(self):
         import cameraSensor
         gpio = types.SimpleNamespace(HIGH=1, LOW=0, output=mock.Mock())
