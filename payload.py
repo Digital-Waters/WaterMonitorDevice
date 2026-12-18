@@ -4,6 +4,7 @@ import json
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 from datetime import datetime, timezone
 
+import deviceClock
 import deviceStatus
 import serviceWatchdog
 
@@ -369,6 +370,11 @@ def _pendingSummary(logs):
     return [(p.get('capture_datetime'), _recordBytes(p)) for p in logs]
 
 
+def backlogCaptureTimes():
+    """Capture times still waiting in the backlog, as originally recorded."""
+    return [p.get('capture_datetime') for p in _readBacklog()[0]]
+
+
 def _setAsideRefused(record, log):
     """Keep a capture the server refused, out of the way of the backlog."""
     line = json.dumps({"refusedAt": datetime.now(timezone.utc).isoformat(), "capture": record})
@@ -467,6 +473,9 @@ def uploadSavedPayloads(log, secrets, session=None, reporter=None):
         # if it refuses a saved one, that capture is at fault and is set aside.
         handledCount = 0
         for payload in logs:
+            # Correct the time of anything captured before the clock was known
+            # (mesh devices only; other records pass through untouched).
+            payload = deviceClock.restamp(payload)
             outcome = uploadPayload(payload, log, secrets, fromFile=True, session=session)
             if outcome == RETRY:
                 break

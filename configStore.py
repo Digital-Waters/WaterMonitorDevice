@@ -13,6 +13,19 @@ LAST_GOOD_FILE = "waterMonitor.last-good.ini"
 PLACEHOLDER_KEYS = ("YOUR_API_KEY_HERE", "12345abcde")
 
 
+def _meshOnly(config):
+    """A device that only ever talks to a mesh gateway; the API key is there."""
+    return (config.get("COMMS", "modem", fallback="").strip().lower() == "meshtastic"
+            and config.get("COMMS", "mode", fallback="").strip().lower() == "only")
+
+
+def canUpload(config):
+    """Whether [SECRETS] holds what is needed to reach the API."""
+    key = config.get("SECRETS", "apiKey", fallback="").strip()
+    url = config.get("SECRETS", "apiURL", fallback="").strip()
+    return bool(url and key and key not in PLACEHOLDER_KEYS)
+
+
 def _read(path):
     """The parsed file. Raises ValueError saying what is wrong with it."""
     config = ConfigParser(interpolation=None)
@@ -22,6 +35,8 @@ def _read(path):
             config.read_file(f)
         if int(config["GENERAL"]["sleepInterval"]) < 1:
             raise ValueError("sleepInterval must be at least 1")
+        if _meshOnly(config):
+            return config
         for key in ("apiURL", "apiKey"):
             if not config["SECRETS"][key].strip():
                 raise ValueError(f"{key} is blank")

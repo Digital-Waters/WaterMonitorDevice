@@ -41,6 +41,8 @@ PING_TIMEOUT=5                        # seconds to wait per target
 FAIL_BEFORE_RESTART=2                 # consecutive failed runs before gentle fix
 FAIL_BEFORE_REBOOT=4                  # consecutive failed runs before reboot
 REBOOT_MIN_UPTIME=3600                # don't reboot within this many secs of boot
+REBOOT_MIN_UPTIME_MESH=86400          # ...or this many, when a mesh modem is fitted
+DEVICE_INI=/home/rpi/dw/waterMonitor.ini
 NET_SERVICES=(dhcpcd wpa_supplicant NetworkManager networking systemd-networkd)
 STATE_DIR=/run/dw_netwatch            # on tmpfs: the counter resets on every boot
 STATE_FILE="$STATE_DIR/fail_count"
@@ -60,6 +62,30 @@ online() {
     done
     return 1
 }
+
+# Value of a key in [COMMS] of waterMonitor.ini, lower-cased; empty if unset.
+comms_setting() {
+    [ -r "$DEVICE_INI" ] || return 0
+    awk -F= -v want="$1" '
+        /^[ \t]*[#;]/ { next }
+        /^[ \t]*\[/   { inside = ($0 ~ /^[ \t]*\[COMMS\]/); next }
+        inside && NF > 1 {
+            key = tolower($1); value = tolower($2)
+            gsub(/[ \t\r]/, "", key); gsub(/[ \t\r]/, "", value)
+            if (key == want) { print value; exit }
+        }' "$DEVICE_INI"
+}
+
+# A device sending over Meshtastic still delivers data with no internet. In
+# mode=only it never has any, so there is nothing to recover. In the other modes
+# wifi is still worth recovering (photos need it), but not with hourly reboots.
+if [ "$(comms_setting modem)" = "meshtastic" ]; then
+    if [ "$(comms_setting mode)" = "only" ]; then
+        log "mesh-only device; no internet expected, nothing to check"
+        exit 0
+    fi
+    REBOOT_MIN_UPTIME="$REBOOT_MIN_UPTIME_MESH"
+fi
 
 mkdir -p "$STATE_DIR"
 fails=0

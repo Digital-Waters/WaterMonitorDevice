@@ -343,6 +343,12 @@ ip route get 1.1.1.1
 `dev wlanext` means the external antenna; `wlan0`/`wlan1` means the onboard
 radio.
 
+A Meshtastic device keeps the onboard radio on by default: the modem takes the
+Pi Zero's only USB port, so the onboard radio is its only wifi. install.sh turns
+it back on (comments out `dtoverlay=disable-wifi`) when `waterMonitor.ini` has
+`modem = meshtastic` or `INSTALL_MESHTASTIC=1` is set. `KEEP_ONBOARD_WIFI=0`
+overrides this.
+
 > **Why not power-save via `iw`?** The old startup script ran
 > `iw dev wlan0 set power_save off`, which needs the `iw` package (not installed
 > on our image) and only lasts until the next driver reload. The modprobe option
@@ -453,3 +459,100 @@ ORP).
 You can also simulate probe inputs by attaching an appropriate adjustable voltage supply to the probe input. 
 
 **CAUTION**: Do not exceed the voltage limits for the probe input you are simulating!
+
+# Meshtastic Comms
+A device can send its readings over [Meshtastic](https://meshtastic.org), a LoRa
+mesh network, where there is no wifi or LTE. Photos are far too large for the
+mesh: it carries the probe readings and the RGBA value, and photos go over
+wifi/LTE only.
+
+```
+ SHORE BOX                                        GATEWAY (home, office, ...)
+ Pi (meshLink.py) --USB-- mesh node  ~~ LoRa ~~  mesh node --USB-- meshGateway.py -- HTTPS --> API
+        ^                          (relay nodes)                         |
+        +---------------- "saved, delete your copy" --------------------+
+```
+
+The device keeps each reading until a gateway confirms it is saved to the
+gateway's disk. The gateway keeps it until the API accepts it. Either side can
+lose power, radio or internet without losing readings.
+
+## On the device
+1. Flash the node (e.g. Heltec V4) with the latest **stable** firmware, set its
+   region and plug it into the Pi's OTG port. Use the same LoRa preset as the
+   gateway and any relays.
+2. Add this to `waterMonitor.ini`:
+
+   ```
+   [COMMS]
+   modem = meshtastic
+   dest = !1a2b3c4d
+   mode = only
+   ```
+   With `mode = only` the device needs no API key; leave `[SECRETS]` as it is.
+3. Run `sudo bash tools/install.sh`, which installs the Meshtastic library when
+   it sees that setting and keeps the onboard wifi radio on, since the modem
+   takes the USB port an external antenna would use. Reboot afterwards.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `dest` | required | Gateway node ID. List two, comma-separated, for redundancy; the second is tried when the first does not answer. |
+| `mode` | `fallback` | `fallback`: wifi/LTE first, mesh when that fails. `always`: both. `only`: mesh only. |
+| `port` | find it | Serial port, e.g. `/dev/ttyACM0`. |
+| `ack_timeout` | `60` | Seconds to wait for each gateway. |
+| `max_per_cycle` | `6` | Most readings sent per cycle, to limit airtime. |
+| `require_pki` | `yes` | Only trust encrypted direct messages. Must match the gateway. |
+| `ch` | `0` | Channel index, used only with `require_pki = no`. |
+
+Set `sleepinterval` to 900 (15 minutes) or more on mesh devices. Airtime is
+shared with everyone in range, and each relay repeats every message.
+
+With `mode = only` the device never uploads photos. They stay in `images/` on the
+SD card until it reaches `imagecleanupstartpercent`, then the oldest are deleted.
+Collect them before that if you want them. In the other modes a photo is uploaded
+when wifi/LTE returns, and the server adds it to the reading the mesh delivered.
+
+## The gateway
+Any always-on Linux machine with internet and its own Meshtastic node, such as a
+spare Pi. It must not be the monitoring device itself.
+
+```
+sudo useradd --system --create-home --groups dialout meshgw
+sudo git clone https://github.com/Digital-Waters/WaterMonitorDevice.git /opt/WaterMonitorDevice
+cd /opt/WaterMonitorDevice/gateway
+sudo python3 -m venv venv
+sudo venv/bin/pip install "meshtastic>=2.7.11,<3" requests
+sudo cp gateway.example.ini gateway.ini        # set api_key; check the radio port
+sudo cp devices.example.csv devices.csv        # one line per device
+sudo chown -R meshgw: . && sudo chmod 600 gateway.ini
+sudo cp mesh_gateway.service /etc/systemd/system/
+sudo systemctl enable --now mesh_gateway
+```
+
+`gateway.ini` holds the gateway's own API key, which it uses for every device it
+serves. Create one key per gateway in the admin site. Restart the service after
+changing it.
+
+`devices.csv` links each device's **node ID** to its serial number. Edits are
+picked up without a restart. Every device must exist in the admin site.
+
+```
+journalctl -u mesh_gateway -f                                  # watch it work
+sudo -u meshgw venv/bin/python meshGateway.py --status         # waiting / sent / rejected
+sudo -u meshgw venv/bin/python meshGateway.py --retry          # after fixing the cause
+```
+
+The gateway's clock must be right (NTP), because mesh-only devices set their time
+from it.
+
+## If nothing arrives
+- The device and gateway nodes must have seen each other (each listed in the
+  other's node list) before encrypted direct messages work.
+- `not in devices.csv` in the gateway log: the node ID is missing or wrong.
+- `Was the modem moved?`: the node is listed against a different box's serial.
+- `not PKI encrypted`: update the node firmware, or see `require_pki`.
+
+## Tests
+`python3 -m unittest discover tests` runs the device and gateway against each
+other over a simulated radio. No hardware or network is needed, but
+`meshtastic` must be installed.

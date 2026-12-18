@@ -11,8 +11,10 @@ import orpSensor
 import payload
 import platform
 import configStore
+import deviceClock
 import imageCleanup
 import imageToRGBA
+import meshLink
 import sensorHealth
 import serviceWatchdog
 
@@ -34,6 +36,7 @@ payloadData = {}
 sensorStatus = {}  # per-sensor health for the latest capture, see sensorHealth
 logFile = 'waterDeviceLog.txt'
 apikey = ""
+comms = None  # Meshtastic settings, or None when no mesh modem is configured
 
 # Function to get device ID dynamically from /proc/cpuinfo
 def load_device_id():
@@ -48,7 +51,7 @@ def load_device_id():
         raise RuntimeError("Failed to load device ID") from e
 
 def getConfig(config, source, problem):
-    global interval, secrets, configSource
+    global interval, secrets, configSource, comms
     global ImageCleanupStartPercent, ImageCleanupStopPercent
 
     configSource = source
@@ -58,7 +61,8 @@ def getConfig(config, source, problem):
         return
 
     interval = int(config["GENERAL"]["sleepInterval"])
-    secrets = config["SECRETS"]
+    secrets = config["SECRETS"] if configStore.canUpload(config) else None
+    comms = meshLink.parseComms(config, log)
     start = configStore.intSetting(config, "ImageCleanupStartPercent", 80, 1, 99)
     stop = configStore.intSetting(config, "ImageCleanupStopPercent", 70, 0, 98)
     if stop >= start:
@@ -77,6 +81,15 @@ def runStep(step, *args):
     except Exception:
         log.exception(f"{step.__name__} failed")
         return False
+
+
+def stampFromMesh():
+    """A mesh-only device has no NTP, so its time comes from the gateway; see
+    deviceClock."""
+    stamp, unsure = deviceClock.stamp()
+    payloadData['capture_datetime'] = stamp
+    if unsure:
+        payloadData[deviceClock.UNSURE_KEY] = unsure
 
 
 def runCycle(deviceID):
@@ -99,6 +112,8 @@ def runCycle(deviceID):
     # UTC, so sending local Pi time (no offset) would store the wrong
     # instant if the device's clock is not on UTC.
     payloadData['capture_datetime'] = datetime.now(timezone.utc).isoformat()
+    if comms:
+        runStep(stampFromMesh)
 
     if not runStep(sendDataPayload):
         # Never lose a reading to a bug. If it was in fact uploaded or queued
@@ -218,6 +233,14 @@ def captureORP():
     recordSensorStatus("orp", orpSensor.lastStatus, value)
 
 def sendDataPayload():
+    # Mesh only: there is no internet, so don't try HTTP or fill its backlog.
+    # If the mesh queue can't be written, save to the backlog instead.
+    if comms and comms["mode"] == "only":
+        if not meshLink.enqueue(payloadData, log):
+            payload.savePayload(payloadData, log)
+        meshLink.send(comms, payloadData['deviceID'], interval, log)
+        return
+
     if secrets is None:
         log.error("No usable config, so this reading is saved, not uploaded. "
                   "Fix waterMonitor.ini and restart.")
@@ -231,8 +254,23 @@ def sendDataPayload():
     }
     # Current settings, so the server knows how often to expect this device.
     deviceConfig = {"sleepIntervalSec": interval, "configSource": configSource}
-    payload.uploadPayload(payloadData, log, secrets, fromFile=False,
-                          lastCapture=lastCapture, deviceConfig=deviceConfig)
+    outcome = payload.uploadPayload(payloadData, log, secrets, fromFile=False,
+                                    lastCapture=lastCapture, deviceConfig=deviceConfig)
+    if not comms:
+        return
+
+    if comms["mode"] == "always":
+        meshLink.enqueue(payloadData, log)
+        meshLink.send(comms, payloadData['deviceID'], interval, log)
+    elif outcome == payload.SENT:
+        # Wifi/LTE works, so leave the mesh quiet and forget what wifi delivered.
+        meshLink.dropUploaded(payload.backlogCaptureTimes(), log)
+    elif outcome == payload.RETRY:
+        # The full reading and its photo are in the wifi backlog; also send the
+        # measurements over the mesh now. (A REFUSED reading would be refused
+        # from the gateway too.)
+        meshLink.enqueue(payloadData, log, inBacklog=True)
+        meshLink.send(comms, payloadData['deviceID'], interval, log)
 
 if __name__ == "__main__":
     loadedConfig = configStore.load()

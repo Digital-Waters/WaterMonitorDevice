@@ -18,7 +18,10 @@
 #   sudo bash tools/install.sh
 # (Re-execs itself under sudo if you forget. Set INSTALL_CAMERA=0 to skip the
 #  camera step on a device with no camera attached. Set KEEP_ONBOARD_WIFI=1 to
-#  leave the onboard radio on as a fallback instead of disabling it.)
+#  leave the onboard radio on as a fallback instead of disabling it. Set
+#  INSTALL_MESHTASTIC=1 to install Meshtastic support; it is also installed when
+#  the device's waterMonitor.ini already selects the meshtastic modem. A
+#  Meshtastic device keeps its onboard radio on unless KEEP_ONBOARD_WIFI=0.)
 
 set -euo pipefail
 
@@ -54,6 +57,15 @@ UNITS_TO_ENABLE=(dw_monitor.service dw_netwatch.timer)
 #   smbus2 -> Atlas EZO probes   requests/toolbelt -> payload.py
 APT_PKGS=(python3 python3-pip git wget rfkill python3-picamera2 python3-pil python3-spidev)
 PIP_PKGS=(requests requests-toolbelt smbus2)
+# Only needed on devices with a Meshtastic modem (meshLink.py).
+MESHTASTIC_PKG="meshtastic>=2.7.11,<3"
+INSTALL_MESHTASTIC="${INSTALL_MESHTASTIC:-auto}"
+MESHTASTIC_DEVICE=0
+if [ "$INSTALL_MESHTASTIC" = "1" ] || { [ "$INSTALL_MESHTASTIC" = "auto" ] \
+    && grep -qiE '^[[:space:]]*modem[[:space:]]*=[[:space:]]*meshtastic' "$DW_DIR/waterMonitor.ini" 2>/dev/null; }; then
+    PIP_PKGS+=("$MESHTASTIC_PKG")
+    MESHTASTIC_DEVICE=1
+fi
 
 # Arducam Pivariety camera. The distro's libcamera-apps does NOT drive this
 # camera -- it needs Arducam's own libcamera build + kernel driver. We invoke
@@ -76,10 +88,11 @@ AIC8800_SRC="/usr/local/src/aic8800dc"
 # USB IDs: mass-storage (pre-eject) mode, then the wifi IDs the driver handles.
 AIC8800_USB_IDS="a69c:5721|a69c:5722|a69c:572a|a69c:88d[cde]|368b:88d[ef]|2357:0147|2604:001[34]|2c4e:0114|3625:0110"
 
-# Leave the onboard radio enabled as a fallback (default: disable it). The
-# external adapter is then pinned to the name wlanext and given a lower dhcpcd
-# route metric so it is preferred.
-KEEP_ONBOARD_WIFI="${KEEP_ONBOARD_WIFI:-0}"
+# Leave the onboard radio enabled as a fallback. The external adapter, if any,
+# is then pinned to the name wlanext and given a lower dhcpcd route metric so it
+# is preferred. Default: on for a Meshtastic device (the modem takes the Pi
+# Zero's only USB port, so the onboard radio is its only wifi), off otherwise.
+KEEP_ONBOARD_WIFI="${KEEP_ONBOARD_WIFI:-$MESHTASTIC_DEVICE}"
 WLANEXT_METRIC=200                             # dhcpcd default for wifi is 300+
 
 # Boot config path moved in Bookworm; support both. Used by camera + wifi steps.
@@ -210,7 +223,10 @@ if [ "$KEEP_ONBOARD_WIFI" = "1" ]; then
         info "WARNING: no /etc/dhcpcd.conf (NetworkManager device?); set the wlanext route metric by hand"
     fi
     if grep -qxF "dtoverlay=disable-wifi" "$BOOT_CFG"; then
-        info "WARNING: $BOOT_CFG still has dtoverlay=disable-wifi; remove it to keep the onboard radio"
+        cp -p "$BOOT_CFG" "$BOOT_CFG.bak-$(date +%Y%m%d%H%M%S)"
+        sed -i 's/^dtoverlay=disable-wifi$/#dtoverlay=disable-wifi  # Digital Waters: onboard radio kept on/' "$BOOT_CFG"
+        info "re-enabled the onboard radio (commented out dtoverlay=disable-wifi in $BOOT_CFG)"
+        REBOOT_NEEDED=1
     fi
 else
     # External USB antenna only: disable the onboard radio.
@@ -248,8 +264,9 @@ fi
 # on GPIO17 -- the device keeps uploading, just with no image.
 #   video -> camera (/dev/video*, /dev/media*, /dev/dma_heap)  gpio -> LED
 #   i2c   -> Atlas EZO probes                                  spi  -> sensor board
-say "Granting $DW_USER access to the camera, GPIO, I2C and SPI"
-for g in video gpio i2c spi; do
+#   dialout -> USB serial (Meshtastic modem)
+say "Granting $DW_USER access to the camera, GPIO, I2C, SPI and USB serial"
+for g in video gpio i2c spi dialout; do
     if ! getent group "$g" >/dev/null; then
         info "group '$g' does not exist on this image; skipping"
     elif id -nG "$DW_USER" | tr ' ' '\n' | grep -qx "$g"; then

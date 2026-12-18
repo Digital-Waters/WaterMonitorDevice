@@ -2,5 +2,11 @@
 __pycache__/
 *.py[cod]
 
+# Mesh gateway: local settings, API key and data
+gateway/gateway.ini
+gateway/devices.csv
+gateway/inbox.db*
+gateway/venv/
+
 # Copy of the device config; holds its API key
 waterMonitor.last-good.ini*
