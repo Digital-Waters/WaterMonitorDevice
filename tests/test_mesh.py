@@ -382,8 +382,9 @@ class Codec(unittest.TestCase):
 
     def test_timestamps_survive_exactly(self):
         rng = random.Random(2)
+        # Up to 2038-01-19: the devices run 32-bit Python, whose time_t ends there.
         for _ in range(5000):
-            iso = datetime.fromtimestamp(rng.uniform(1.76e9, 2.2e9), timezone.utc).isoformat()
+            iso = datetime.fromtimestamp(rng.uniform(1.76e9, 2**31 - 1), timezone.utc).isoformat()
             message = meshCodec.decode(meshCodec.encodeReading(reading(iso)))
             self.assertEqual(meshCodec.captureBody(message, SERIAL)["captureDateTime"], iso)
 
