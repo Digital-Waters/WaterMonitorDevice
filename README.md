@@ -343,6 +343,12 @@ ip route get 1.1.1.1
 `dev wlanext` means the external antenna; `wlan0`/`wlan1` means the onboard
 radio.
 
+A Meshtastic device keeps the onboard radio on by default: the modem takes the
+Pi Zero's only USB port, so the onboard radio is its only wifi. install.sh turns
+it back on (comments out `dtoverlay=disable-wifi`) when `waterMonitor.ini` has
+`modem = meshtastic` or `INSTALL_MESHTASTIC=1` is set. `KEEP_ONBOARD_WIFI=0`
+overrides this.
+
 > **Why not power-save via `iw`?** The old startup script ran
 > `iw dev wlan0 set power_save off`, which needs the `iw` package (not installed
 > on our image) and only lasts until the next driver reload. The modprobe option
@@ -485,7 +491,8 @@ lose power, radio or internet without losing readings.
    ```
    With `mode = only` the device needs no API key; leave `[SECRETS]` as it is.
 3. Run `sudo bash tools/install.sh`, which installs the Meshtastic library when
-   it sees that setting.
+   it sees that setting and keeps the onboard wifi radio on, since the modem
+   takes the USB port an external antenna would use. Reboot afterwards.
 
 | Setting | Default | Meaning |
 |---|---|---|
